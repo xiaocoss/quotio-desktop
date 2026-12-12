@@ -262,16 +262,30 @@ async fn codex_repair_session_visibility() -> Result<String, String> {
     Ok(summary.message)
 }
 
-/// 拉取代理实际服务的 codex 模型（前端模型下拉用）。best-effort：拿不到返回空，前端回退内置列表。
+/// 用方案自身的参数查询模型，慢请求不能阻塞界面或占用 core 锁。
 #[tauri::command]
-fn fetch_codex_models(state: State<'_, DesktopState>) -> Result<Vec<String>, String> {
-    let (endpoint, api_key) = {
-        let core = lock_core(&state.core);
-        core.codex_model_fetch_params()
-    };
-    Ok(quotio_core::codex_launch::fetch_proxy_codex_models(
-        &endpoint, &api_key,
-    ))
+async fn fetch_codex_models(
+    state: State<'_, DesktopState>,
+    proxy_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<Vec<String>, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (endpoint, key) = lock_core(&core).codex_model_fetch_params(
+            proxy_url.as_deref().unwrap_or_default(),
+            api_key.as_deref().unwrap_or_default(),
+        )?;
+        quotio_core::codex_launch::fetch_proxy_codex_models(&endpoint, &key)
+    })
+    .await
+    .map_err(|_| "unavailable".to_string())?
+}
+
+#[tauri::command]
+async fn list_codex_catalog_models() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(quotio_core::codex_catalog::visible_models)
+        .await
+        .map_err(|_| "unavailable".to_string())?
 }
 
 #[tauri::command]
@@ -1909,6 +1923,7 @@ pub fn run() {
             codex_active_profile,
             codex_repair_session_visibility,
             fetch_codex_models,
+            list_codex_catalog_models,
             discover_available_models,
             refresh_fallback_route_state,
             credential_status,

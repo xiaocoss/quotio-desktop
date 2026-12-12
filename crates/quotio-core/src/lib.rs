@@ -1284,6 +1284,16 @@ impl AppCore {
                 ManagementCoreError::Unavailable("找不到该启动方案，请刷新后重试".to_string())
             })?;
 
+        // 在停止已有会话前先校验目标方案，避免输入错误导致现有会话中断。
+        let (proxy_url, api_key) = self
+            .codex_model_fetch_params(&profile.proxy_url, &profile.api_key)
+            .map_err(|_| ManagementCoreError::Unavailable("请检查启动方案的代理地址".into()))?;
+        if profile.model.trim().chars().any(char::is_control) {
+            return Err(ManagementCoreError::Unavailable(
+                "模型名称不能包含控制字符".into(),
+            ));
+        }
+
         // 已经在跑：同一套幂等返回；不同套（或只有旧备份）先完整清理再起新的。
         if self.codex_active() {
             if codex_runtime_satisfies_start(
@@ -1342,13 +1352,6 @@ impl AppCore {
             }
 
             self.ensure_proxy_running()?;
-            let local_endpoint = self.app_state().proxy.endpoint.clone();
-            // 方案指定了代理地址就用它（让不同方案走不同账号池）；留空回退本机端点。
-            let proxy_url = if profile.proxy_url.trim().is_empty() {
-                local_endpoint
-            } else {
-                profile.proxy_url.trim().to_string()
-            };
             // 只有 Codex 真在跑时才关它（避免运行中的实例覆盖我们写的 config、并让它重启读到新
             // 配置）并等它退干净；没在跑（典型：首次启动 / 切换时已先停掉旧的）就别白等这 500ms。
             if codex_launch::codex_app_process_running() {
@@ -1374,19 +1377,6 @@ impl AppCore {
             if !profile.model.trim().is_empty() {
                 model_slots.insert(ModelSlot::Sonnet, profile.model.trim().to_string());
             }
-            // bearer token（写入 config.toml 的 experimental_bearer_token）：
-            // 优先用用户在表单里填的；没填就自动用代理的第一个 api-key，省得手填。
-            let api_key = if !profile.api_key.trim().is_empty() {
-                profile.api_key.clone()
-            } else {
-                // 没填就自动取代理的 api-key：先管理快照，再读代理配置兜底。
-                self.management_snapshot
-                    .api_keys
-                    .first()
-                    .cloned()
-                    .or_else(|| get_api_keys().into_iter().next())
-                    .unwrap_or_default()
-            };
             let request = AgentConfigurationRequest {
                 agent_id: "codex".to_string(),
                 mode: AgentConfigMode::Automatic,
@@ -1618,17 +1608,20 @@ impl AppCore {
         completed
     }
 
-    /// 拉取代理真实模型所需的参数（推理端点 + 一个 api-key）。
-    /// 单独取出来，让命令层在拿到后释放锁再发 HTTP，避免阻塞期间一直持锁。
-    pub fn codex_model_fetch_params(&self) -> (String, String) {
-        let endpoint = self.proxy.state.endpoint.clone();
-        let api_key = self
-            .management_snapshot
-            .api_keys
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        (endpoint, api_key)
+    /// 方案编辑和启动使用同一套参数，返回后释放 core 锁再发 HTTP。
+    pub fn codex_model_fetch_params(
+        &self,
+        endpoint: &str,
+        api_key: &str,
+    ) -> Result<(String, String), String> {
+        codex_launch::proxy_target(&self.proxy.state.endpoint, endpoint, api_key, || {
+            self.management_snapshot
+                .api_keys
+                .first()
+                .cloned()
+                .or_else(|| get_api_keys().into_iter().next())
+                .unwrap_or_default()
+        })
     }
 
     pub fn list_agent_backups(

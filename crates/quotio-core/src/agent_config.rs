@@ -52,7 +52,7 @@ fn codex_config_path() -> PathBuf {
     quotio_platform::expand_home_path("~/.codex/config.toml")
 }
 
-fn codex_catalog_line() -> String {
+fn codex_catalog_line(model: &str, reasoning: &mut String) -> String {
     #[cfg(test)]
     if let Some(line) = CODEX_CATALOG_LINE_OVERRIDE
         .lock()
@@ -62,14 +62,18 @@ fn codex_catalog_line() -> String {
         return line;
     }
 
-    crate::codex_catalog::ensure_catalog()
-        .map(|path| {
-            format!(
-                "model_catalog_json = \"{}\"\n",
-                toml_escape(&crate::codex_catalog::toml_path_value(&path))
-            )
-        })
-        .unwrap_or_default()
+    let Some(path) = crate::codex_catalog::ensure_catalog() else {
+        return String::new();
+    };
+    if !model.is_empty() {
+        if let Some(level) = crate::codex_catalog::supported_effort(&path, model, reasoning) {
+            *reasoning = level;
+        }
+    }
+    format!(
+        "model_catalog_json = \"{}\"\n",
+        toml_escape(&crate::codex_catalog::toml_path_value(&path))
+    )
 }
 
 pub fn read_agent_configuration(
@@ -639,28 +643,27 @@ fn claude_configs(
 
 fn codex_configs(request: &AgentConfigurationRequest) -> Vec<RawAgentConfigOutput> {
     let config_path = codex_config_path();
-    let reasoning = if request.reasoning_effort.trim().is_empty() {
-        "high"
+    let mut reasoning = request.reasoning_effort.trim().to_owned();
+    if reasoning.is_empty() {
+        reasoning = "high".into();
+    }
+    let base_url = crate::codex_launch::proxy_base(&request.proxy_url);
+    // 不指定时让 Codex 决定，绝不能沿用通用 Sonnet 槽的 Claude 默认值。
+    let model = request
+        .model_slots
+        .get(&ModelSlot::Sonnet)
+        .map(|model| model.trim())
+        .unwrap_or_default();
+    let model_line = if model.is_empty() {
+        String::new()
     } else {
-        request.reasoning_effort.trim()
+        format!("model = \"{}\"\n", toml_escape(model))
     };
-    // base_url 必须带 /v1（Codex 桌面应用要求；官方文档示例即 http://host:port/v1）。
-    let trimmed_url = request.proxy_url.trim().trim_end_matches('/');
-    let base_url = if trimmed_url.ends_with("/v1") {
-        trimmed_url.to_string()
-    } else {
-        format!("{trimmed_url}/v1")
-    };
-    // 自定义 model_provider 下 Codex 拿不到服务端下发的模型目录,推理档位会退回通用默认的
-    // 4 档(丢失 max / ultra)。把本机 codex 二进制里内置的目录提取出来指给它,档位就恢复了。
-    // 提取失败(找不到 codex、二进制格式变了)就**不写这个键**,保持从前的行为。见 codex_catalog。
-    let catalog_line = codex_catalog_line();
-    // 对齐 CLIProxyAPI 官方文档：必须有 model_provider + supports_websockets（App 走 websocket）。
+    let catalog_line = codex_catalog_line(model, &mut reasoning);
     let managed = format!(
-        "# CLIProxyAPI Configuration for Codex\nmodel_provider = \"cliproxyapi\"\nmodel = \"{}\"\nmodel_reasoning_effort = \"{}\"\nplan_mode_reasoning_effort = \"{}\"\nsupports_websockets = true\n{}\n[model_providers.cliproxyapi]\nname = \"cliproxyapi\"\nbase_url = \"{}\"\nexperimental_bearer_token = \"{}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
-        toml_escape(&slot_model(request, ModelSlot::Sonnet)),
-        toml_escape(reasoning),
-        toml_escape(reasoning),
+        "# CLIProxyAPI Configuration for Codex\nmodel_provider = \"cliproxyapi\"\n{model_line}model_reasoning_effort = \"{}\"\nplan_mode_reasoning_effort = \"{}\"\nsupports_websockets = true\n{}\n[model_providers.cliproxyapi]\nname = \"cliproxyapi\"\nbase_url = \"{}\"\nexperimental_bearer_token = \"{}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+        toml_escape(&reasoning),
+        toml_escape(&reasoning),
         catalog_line,
         toml_escape(&base_url),
         toml_escape(&request.api_key),
@@ -1064,10 +1067,12 @@ fn split_managed_block(managed: &str) -> (String, String) {
 fn remove_codex_managed_config(existing: &str) -> String {
     let mut filtered = Vec::new();
     let mut skipping_cliproxy_section = false;
+    let mut top_level = true;
 
     for line in existing.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            top_level = false;
             let section = trimmed.trim_start_matches('[').trim_end_matches(']');
             skipping_cliproxy_section = section == "model_providers.cliproxyapi"
                 || section.starts_with("model_providers.cliproxyapi.");
@@ -1086,7 +1091,7 @@ fn remove_codex_managed_config(existing: &str) -> String {
             continue;
         }
 
-        let is_top_level_managed = !trimmed.starts_with('[')
+        let is_top_level_managed = top_level
             && [
                 "model_provider",
                 "model",
@@ -1098,7 +1103,11 @@ fn remove_codex_managed_config(existing: &str) -> String {
                 "model_catalog_json",
             ]
             .iter()
-            .any(|key| trimmed.starts_with(&format!("{} =", key)));
+            .any(|key| {
+                trimmed
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.trim() == *key)
+            });
         if is_top_level_managed {
             continue;
         }
@@ -1290,6 +1299,7 @@ model = "gpt-5"
         let output = remove_codex_managed_config(input);
         assert!(!output.contains("model_providers.cliproxyapi"));
         assert!(output.contains("[profiles.user]"));
+        assert!(output.contains("model = \"gpt-5\""));
     }
 
     #[test]
@@ -1316,14 +1326,14 @@ model = "gpt-5"
 
     #[test]
     fn codex_proxy_config_uses_provider_token_without_overwriting_codex_auth() {
-        let request = AgentConfigurationRequest {
+        let mut request = AgentConfigurationRequest {
             agent_id: "codex".to_string(),
             mode: AgentConfigMode::Automatic,
             setup_mode: AgentSetupMode::Proxy,
             storage_option: AgentConfigStorageOption::Json,
             proxy_url: "http://127.0.0.1:28317/v1".to_string(),
             api_key: "sk-test-proxy-key".to_string(),
-            model_slots: default_model_slots(),
+            model_slots: BTreeMap::new(),
             use_oauth: false,
             available_models: default_available_models(),
             reasoning_effort: String::new(),
@@ -1340,6 +1350,19 @@ model = "gpt-5"
         assert!(content.contains("base_url = \"http://127.0.0.1:28317/v1\""));
         assert!(content.contains("experimental_bearer_token = \"sk-test-proxy-key\""));
         assert!(content.contains("requires_openai_auth = true"));
+        assert!(!content
+            .split('[')
+            .next()
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("model =")));
+        request
+            .model_slots
+            .insert(ModelSlot::Sonnet, " tenant/gpt-6.3-astra ".into());
+        let custom = codex_configs(&request);
+        assert!(custom[0]
+            .content
+            .contains("model = \"tenant/gpt-6.3-astra\""));
     }
 
     #[test]

@@ -22,7 +22,10 @@ describe("mockInvoke fetch_codex_reasoning_levels", () => {
       mockInvoke<string[]>("fetch_codex_reasoning_levels", { model: "gpt-5.5" }),
     ).resolves.toEqual(["low", "medium", "high", "xhigh"]);
     await expect(
-      mockInvoke<string[]>("fetch_codex_reasoning_levels", { model: "vendor/gpt-5.6-sol" }),
+      mockInvoke<string[]>("fetch_codex_reasoning_levels", { model: "vendor/custom-model" }),
     ).resolves.toEqual([]);
+    await expect(
+      mockInvoke<string[]>("fetch_codex_reasoning_levels", { model: "vendor/gpt-6.3-astra" }),
+    ).resolves.toContain("persistent");
   });
 });

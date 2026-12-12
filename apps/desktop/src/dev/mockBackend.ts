@@ -753,14 +753,19 @@ export async function mockInvoke<T>(command: string, args?: Record<string, unkno
       return false as unknown as T;
     case "codex_active_profile":
       return null as unknown as T;
+    case "list_codex_catalog_models":
+      return ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"] as unknown as T;
     case "fetch_codex_models":
-      return ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark", "codex-auto-review"] as unknown as T;
+      return ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.5", "vendor/gpt-6.2-sol"] as unknown as T;
     case "fetch_codex_reasoning_levels": {
-      const model = String(args?.model ?? "").trim().toLowerCase();
-      if (model === "gpt-5.6-sol" || model === "gpt-5.6-terra") {
+      const model = String(args?.model ?? "").trim().toLowerCase().split("/").pop() ?? "";
+      if (model === "gpt-6.3-astra") {
+        return ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as unknown as T;
+      }
+      if (["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-sol", "gpt-5.6-terra"].includes(model)) {
         return ["low", "medium", "high", "xhigh", "max", "ultra"] as unknown as T;
       }
-      if (model === "gpt-5.6-luna") {
+      if (model === "gpt-5.6-luna" || model === "gpt-6-luna") {
         return ["low", "medium", "high", "xhigh", "max"] as unknown as T;
       }
       if (/^gpt-5(?:$|\.(?:[0-5])(?:$|[.-]))/.test(model)) {

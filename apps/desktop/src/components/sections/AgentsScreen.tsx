@@ -20,7 +20,8 @@ import type {
 import { Select } from "../Select";
 import { Switch } from "../Switch";
 import { useT } from "../../i18n";
-import { normalizeCodexReasoningLevels } from "../../lib/codexReasoning";
+import { compatibleReasoning, normalizeCodexReasoningLevels } from "../../lib/codexReasoning";
+import { CODEX_OFFLINE_MODELS, profileModelOptions, proxyFailure, type ProxyModelState } from "../../lib/codexModels";
 import { invoke } from "../../lib/tauri";
 import "./agents.css";
 import "./agents-rose.css";
@@ -56,15 +57,6 @@ type AgentsScreenProps = {
 
 const modelSlots: ModelSlot[] = ["opus", "sonnet", "haiku"];
 
-// Codex 模型的**回退**列表（仅当拉不到代理实时模型时用）；实际优先用 fetch_codex_models 从代理拉。
-const CODEX_MODELS = [
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex-spark",
-  "codex-auto-review",
-];
-
 // Kiro（claude-* via kiro-rs）模型。当配置的 API 密钥绑定到 Kiro 时,模型下拉改用这组。
 // 只列 Kiro 免费账号能跑的（Sonnet 4.5 / Haiku 4.5）——列出账号用不了的(Opus、Sonnet 4.6)
 // 会触发上游 INVALID_MODEL_ID 并冷却整个 Kiro 账号。与后端 DEFAULT_KIRO_MODELS 保持一致。
@@ -74,13 +66,6 @@ const KIRO_MODELS = [
   "claude-haiku-4-5-20251001",
   "claude-haiku-4-5-20251001-thinking",
 ];
-
-// Codex 思考程度（model_reasoning_effort）的档位**不是固定的**：它按 model slug 从 Codex 的
-// 模型目录里查（实测 gpt-5.6-sol/terra 六档 low…ultra，luna 五档，gpt-5.5 及更早只有四档）。
-// 所以下拉项由后端 fetch_codex_reasoning_levels 按当前模型给出，这里只保留兜底。
-// 兜底用 Codex 对自定义 provider 的通用默认四档；不含 minimal —— 目录里没有任何模型支持它，
-// 选了就是往 config.toml 写一个无效的 model_reasoning_effort。
-const CODEX_REASONING_FALLBACK = ["low", "medium", "high", "xhigh"];
 
 // effort → 共享的 i18n key。和日志页/设置页复用同一批标签，三处永远一致。
 const REASONING_I18N: Record<string, string> = {
@@ -223,15 +208,54 @@ export function AgentsScreen({
     return () => window.cancelAnimationFrame(frame);
   }, [profileDraftId, profileDraftOpen]);
 
-  // 从运行中的代理拉它实际服务的模型。**不能只在挂载时拉一次**:用户去「服务商」页改了
-  // 自定义接口(加/改模型名、加模型前缀)后,代理的 /v1/models 就变了,而本页的 proxyModels
-  // 还是旧的 —— 下拉里看不到刚加的带前缀模型(如 weiloo/gpt-5.5),得手动点刷新才出来。
-  // 所以打开「新建 / 编辑方案」表单时也重拉一次(下拉只有那时才用得上,拉得最准)。
-  const refreshProxyModels = useCallback(() => {
+  const [catalogModels, setCatalogModels] = useState<string[]>([]);
+  const [profileProxy, setProfileProxy] = useState<ProxyModelState>({ status: "loading" });
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [connectionEdited, setConnectionEdited] = useState(false);
+  const [manualModel, setManualModel] = useState(false);
+  const draftUrl = profileDraft?.proxy_url.trim() ?? "";
+  const draftKey = profileDraft?.api_key.trim() ?? "";
+
+  function refreshProfileModels() {
+    setConnectionEdited(false);
+    setRefreshVersion((v) => v + 1);
+  }
+
+  // Never send an existing key to a partially typed address. Explicit refresh
+  // after an edit; automatically refresh when opening a scheme or starting the proxy.
+  useEffect(() => {
+    if (!profileDraftOpen) return;
+    if (connectionEdited) {
+      setProfileProxy({ status: "changed" });
+      return;
+    }
+    let stale = false;
+    setProfileProxy({ status: "loading" });
+    invoke<string[]>("fetch_codex_models", { proxyUrl: draftUrl, apiKey: draftKey })
+      .then((ids) => { if (!stale) setProfileProxy({ status: "ready", ids }); })
+      .catch((err) => { if (!stale) setProfileProxy(proxyFailure(err)); });
+    return () => { stale = true; };
+  }, [profileDraftOpen, profileDraftId, draftUrl, draftKey, connectionEdited, refreshVersion,
+    appState.proxy.endpoint, appState.proxy.status]);
+
+  useEffect(() => {
+    if (!profileDraftOpen && expandedId !== "codex") return;
+    let stale = false;
+    invoke<string[]>("list_codex_catalog_models")
+      .then((ids) => { if (!stale) setCatalogModels(ids); })
+      .catch(() => { if (!stale) setCatalogModels([]); });
+    return () => { stale = true; };
+  }, [profileDraftOpen, expandedId, refreshVersion]);
+
+  // General agent configuration is separate; never show a scheme's private models there.
+  useEffect(() => {
+    if (expandedId !== "codex") return;
+    let stale = false;
     invoke<string[]>("fetch_codex_models")
-      .then(setProxyModels)
-      .catch((err) => console.warn("[AgentsScreen] fetch_codex_models:", err));
-  }, []);
+      .then((ids) => { if (!stale) setProxyModels(ids); })
+      .catch(() => { if (!stale) setProxyModels([]); });
+    return () => { stale = true; };
+  }, [expandedId, appState.proxy.status, appState.proxy.endpoint]);
 
   const refreshDreamSkinThemes = useCallback(async () => {
     if (!isWindows) return;
@@ -248,7 +272,6 @@ export function AgentsScreen({
     invoke<string | null>("codex_active_profile")
       .then((id) => setActiveProfileId(id ?? null))
       .catch((err) => console.warn("[AgentsScreen] codex_active_profile:", err));
-    refreshProxyModels();
     void refreshDreamSkinThemes();
     // 后台监控发现用户自己退出了 Codex（没点「停止」）：状态回落，配置已自动还原。
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -273,7 +296,6 @@ export function AgentsScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const codexModelList = proxyModels.length > 0 ? proxyModels : CODEX_MODELS;
   const accountEmail = (key: string) =>
     codexAccounts.find((account) => account.key === key)?.email || key;
   const maskKey = (key: string) => {
@@ -306,7 +328,7 @@ export function AgentsScreen({
   const draftModel = profileDraft?.model.trim() ?? "";
   const currentModelCatalog = modelCatalog.model === draftModel ? modelCatalog : null;
   const modelLevels = currentModelCatalog?.levels ?? [];
-  const modelLevelsLoading = currentModelCatalog?.loading ?? false;
+  const modelLevelsLoading = !!draftModel && (!currentModelCatalog || currentModelCatalog.loading);
   const modelLevelsError = currentModelCatalog?.error ?? false;
   useEffect(() => {
     if (!draftModel) {
@@ -316,45 +338,25 @@ export function AgentsScreen({
     let stale = false;
     const model = draftModel;
     setModelCatalog({ model, levels: [], loading: true, error: false });
-    invoke<unknown>("fetch_codex_reasoning_levels", { model })
-      .then((payload) => {
-        if (stale) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const payload = await invoke<unknown>("fetch_codex_reasoning_levels", { model });
         const levels = normalizeCodexReasoningLevels(payload);
-        if (levels === null) {
-          console.warn(
-            "[AgentsScreen] fetch_codex_reasoning_levels returned malformed data:",
-            Array.isArray(payload)
-              ? "array contains a blank or non-string entry"
-              : `expected an array, received ${typeof payload}`,
-          );
-          setModelCatalog({ model, levels: [], loading: true, error: true });
-          return;
-        }
-        setModelCatalog({ model, levels, loading: true, error: false });
-      })
-      .catch((err) => {
-        if (stale) return;
-        console.warn("[AgentsScreen] fetch_codex_reasoning_levels:", err);
-        setModelCatalog({ model, levels: [], loading: true, error: true });
-      })
-      .finally(() => {
-        if (stale) return;
-        setModelCatalog((current) => (
-          current.model === model ? { ...current, loading: false } : current
-        ));
-      });
-    return () => { stale = true; };
-  }, [draftModel]);
+        if (!stale) setModelCatalog({ model, levels: levels ?? [], loading: false, error: levels === null });
+      } catch {
+        if (!stale) setModelCatalog({ model, levels: [], loading: false, error: true });
+      }
+    }, manualModel ? 240 : 0);
+    return () => { stale = true; window.clearTimeout(timer); };
+  }, [draftModel, manualModel, refreshVersion]);
 
-  const reasoningOptions = useMemo(() => {
-    const levels = modelLevels.length > 0 ? modelLevels : CODEX_REASONING_FALLBACK;
-    const current = profileDraft?.reasoning?.trim();
-    // 保底：方案里已选的档位若不在当前模型的支持列表里（换了模型、或目录取不到），也保留为
-    // 选项——否则下拉显示空白，一保存就把它悄悄改掉了。
-    const all = current && !levels.includes(current) ? [...levels, current] : levels;
-    return all.map((effort) => ({ value: effort, label: reasoningLabel(effort) }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelLevels, profileDraft?.reasoning, t]);
+  const reasoning = compatibleReasoning(modelLevels, profileDraft?.reasoning ?? "");
+  const reasoningOptions = reasoning.options.map((effort) => ({ value: effort, label: reasoningLabel(effort) }));
+  const modelOptionsForProfile = profileModelOptions(profileProxy, catalogModels, draftModel);
+  const proxyStatus = profileProxy.status !== "ready" ? profileProxy.status
+    : !profileProxy.ids.length ? "empty"
+    : !draftModel ? "default"
+    : profileProxy.ids.includes(draftModel) ? "listed" : "unlisted";
 
   function persistProfiles(
     next: CodexLaunchProfile[],
@@ -368,8 +370,8 @@ export function AgentsScreen({
 
   function openNewProfile() {
     setLaunchMsg(null);
-    // 重拉模型:自定义接口刚改过(如新加了模型前缀)时,下拉才能看到 weiloo/gpt-5.5 这类新名字。
-    refreshProxyModels();
+    setManualModel(false);
+    refreshProfileModels();
     void refreshDreamSkinThemes();
     setProfileDraft({
       id: null,
@@ -388,7 +390,8 @@ export function AgentsScreen({
   // 编辑:把现有方案预填进同一个小表单(submitProfileDraft 按 id 命中就更新而不是新增)。
   function openEditProfile(profile: CodexLaunchProfile) {
     setLaunchMsg(null);
-    refreshProxyModels();
+    setManualModel(false);
+    refreshProfileModels();
     void refreshDreamSkinThemes();
     setProfileDraft({
       id: profile.id,
@@ -455,7 +458,7 @@ export function AgentsScreen({
   }
 
   function submitProfileDraft() {
-    if (!profileDraft) return;
+    if (!profileDraft || modelLevelsLoading) return;
     const name = profileDraft.name.trim();
     if (!name) {
       setLaunchMsg({ ok: false, text: t("agents.launch.needName", "请填写方案名称") });
@@ -474,8 +477,8 @@ export function AgentsScreen({
       dream_skin_theme_id: profileDraft.dream_skin_theme_id || "dream",
       bound_account: profileDraft.bound_account,
       proxy_url: profileDraft.proxy_url.trim(),
-      model: profileDraft.model,
-      reasoning: profileDraft.reasoning || "high",
+      model: draftModel,
+      reasoning: reasoning.value,
       api_key: profileDraft.api_key.trim(),
     };
     const exists = codexProfiles.some((profile) => profile.id === saved.id);
@@ -901,8 +904,11 @@ export function AgentsScreen({
                 <input
                   type="password"
                   value={profileDraft.api_key}
-                  placeholder={t("agents.launch.apiKeyPlaceholder", "留空 = 自动取代理第一个 key")}
-                  onChange={(event) => setProfileDraft((draft) => (draft ? { ...draft, api_key: event.target.value } : draft))}
+                  placeholder={t("agents.launch.apiKeyPlaceholder")}
+                  onChange={(event) => {
+                    setConnectionEdited(true);
+                    setProfileDraft((draft) => (draft ? { ...draft, api_key: event.target.value } : draft));
+                  }}
                 />
               </label>
               <label style={{ gridColumn: "1 / -1" }}>
@@ -910,30 +916,54 @@ export function AgentsScreen({
                 <input
                   value={profileDraft.proxy_url}
                   placeholder={appState.proxy.endpoint || "http://127.0.0.1:28317"}
-                  onChange={(event) => setProfileDraft((draft) => (draft ? { ...draft, proxy_url: event.target.value } : draft))}
+                  onChange={(event) => {
+                    setConnectionEdited(true);
+                    setProfileDraft((draft) => (draft ? { ...draft, proxy_url: event.target.value } : draft));
+                  }}
                 />
               </label>
-              <label>
-                {t("agents.codexModel", "模型")}
-                <Select
-                  value={profileDraft.model}
-                  options={[
-                    { value: "", label: t("agents.unspecified") },
-                    // 保底:方案里已选的模型若不在当前模型列表中(代理没跑 → 回退到内置列表,
-                    // 或列表还没刷新到),也要保留为选项 —— 否则编辑时下拉显示空白,一保存就把
-                    // 模型悄悄丢了。
-                    ...(profileDraft.model.trim() && !codexModelList.includes(profileDraft.model.trim())
-                      ? [{ value: profileDraft.model.trim(), label: profileDraft.model.trim() }]
-                      : []),
-                    ...codexModelList.map((model) => ({ value: model, label: model })),
-                  ]}
-                  onChange={(value) => setProfileDraft((draft) => (draft ? { ...draft, model: value } : draft))}
-                />
-              </label>
-              <label>
+              <div className="scheme-model-field">
+                <div className="scheme-model-header">
+                  <span>{t("agents.codexModel", "模型")}</span>
+                  <button type="button" onClick={() => setManualModel(!manualModel)}>
+                    {t(manualModel ? "agents.models.choose" : "agents.models.manual")}
+                  </button>
+                  <button type="button" onClick={refreshProfileModels} disabled={proxyStatus === "loading"}>
+                    {t("agents.models.refresh")}
+                  </button>
+                </div>
+                {manualModel ? (
+                  <input
+                    autoFocus
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label={t("agents.models.manual")}
+                    placeholder="gpt-6.3-astra"
+                    value={profileDraft.model}
+                    onChange={(event) => setProfileDraft((draft) => draft ? { ...draft, model: event.target.value } : draft)}
+                  />
+                ) : (
+                  <Select
+                    value={draftModel}
+                    options={[
+                      { value: "", label: t("agents.unspecified") },
+                      ...modelOptionsForProfile.map(({ id, listed }) => ({
+                        value: id, label: listed || profileProxy.status !== "ready"
+                          ? id : id + " · " + t("agents.models.notListed"),
+                      })),
+                    ]}
+                    onChange={(value) => setProfileDraft((draft) => draft ? { ...draft, model: value } : draft)}
+                  />
+                )}
+                <span className="codex-reasoning-status" role="status">
+                  {t("agents.models." + proxyStatus)}
+                </span>
+              </div>
+              <label className="scheme-effort-field">
                 {t("agents.codexReasoning", "思考程度")}
                 <Select
-                  value={profileDraft.reasoning}
+                  value={reasoning.value}
+                  disabled={modelLevelsLoading}
                   options={reasoningOptions}
                   onChange={(value) => setProfileDraft((draft) => (draft ? { ...draft, reasoning: value } : draft))}
                 />
@@ -945,6 +975,12 @@ export function AgentsScreen({
                   <span className="codex-reasoning-status err" role="alert" aria-live="polite">
                     {t("agents.reasoningLoadFailed", "读取 Codex 推理档位失败")}
                   </span>
+                ) : reasoning.value !== profileDraft.reasoning ? (
+                  <span className="codex-reasoning-status" role="status">
+                    {t("agents.models.effortAdjusted")} {reasoningLabel(reasoning.value)}
+                  </span>
+                ) : draftModel && !modelLevels.length ? (
+                  <span className="codex-reasoning-status">{t("agents.models.unknownEffort")}</span>
                 ) : null}
               </label>
             </div>
@@ -952,7 +988,7 @@ export function AgentsScreen({
               {t("agents.launch.accountHint", "绑定账号仅用于让应用登录启动；实际调用走代理，该账号本身不耗额度。")}
             </p>
             <div className="inline-actions">
-              <button className="primary-action" type="button" onClick={submitProfileDraft}>
+              <button className="primary-action" type="button" disabled={modelLevelsLoading} onClick={submitProfileDraft}>
                 {t("agents.launch.saveProfile", "保存方案")}
               </button>
               <button className="secondary-action" type="button" onClick={() => setProfileDraft(null)}>
@@ -984,9 +1020,9 @@ export function AgentsScreen({
           ? proxyModels
           : [
               ...new Set([
-                ...CODEX_MODELS,
+                ...(catalogModels.length ? catalogModels : CODEX_OFFLINE_MODELS),
                 ...modelOptions
-                  .filter((model) => /gpt-5|codex/i.test(model.id))
+                  .filter((model) => /gpt-|codex/i.test(model.id))
                   .map((model) => model.id),
               ]),
             ];

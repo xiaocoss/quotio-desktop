@@ -14,3 +14,15 @@ export function normalizeCodexReasoningLevels(payload: unknown): string[] | null
   }
   return levels;
 }
+
+export function compatibleReasoning(levels: string[], requested: string) {
+  const current = requested.trim() || "high";
+  // No catalog match: keep a custom provider's saved effort. Never offer a
+  // stale, unsupported effort when the model has provided a definitive list.
+  if (!levels.length) {
+    const options = [...new Set(["low", "medium", "high", "xhigh", current])];
+    return { options, value: current };
+  }
+  const value = levels.includes(current) ? current : levels.includes("high") ? "high" : levels[0];
+  return { options: levels, value };
+}

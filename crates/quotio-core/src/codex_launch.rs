@@ -279,41 +279,84 @@ pub fn detect_codex_app_path_cached() -> Option<PathBuf> {
 
 // ---------- 从代理拉取真实模型 ----------
 
-/// 从运行中的代理拉它实际服务的全部模型（OpenAI 兼容 `GET /v1/models`），不做筛选。
-/// best-effort：拿不到（代理没跑 / 无 key / 网络错）就返回空，前端回退到内置列表。
-pub fn fetch_proxy_codex_models(endpoint: &str, api_key: &str) -> Vec<String> {
-    let base = endpoint.trim_end_matches('/').trim_end_matches("/v1");
-    if base.is_empty() || api_key.is_empty() {
-        return Vec::new();
+pub(crate) fn proxy_base(endpoint: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
     }
-    let url = format!("{base}/v1/models");
+}
+
+/// 模型列表和启动共用同一地址和密钥。只允许在原端点复用本机默认密钥。
+pub(crate) fn proxy_target(
+    local: &str,
+    endpoint: &str,
+    key: &str,
+    default_key: impl FnOnce() -> String,
+) -> Result<(String, String), String> {
+    let endpoint = if endpoint.trim().is_empty() {
+        local
+    } else {
+        endpoint.trim()
+    };
+    let url = url::Url::parse(&proxy_base(endpoint)).map_err(|_| "invalid_url")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid_url".into());
+    }
+    let key = if !key.trim().is_empty() {
+        key.trim().to_owned()
+    } else if url::Url::parse(&proxy_base(local)).as_ref() == Ok(&url) {
+        default_key()
+    } else {
+        String::new()
+    };
+    Ok((endpoint.to_owned(), key))
+}
+
+/// 只读模型列表，不转发重定向，不把含密钥或地址的原始错误传回界面。
+pub fn fetch_proxy_codex_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String> {
+    let url = format!("{}/models", proxy_base(endpoint));
     let agent = ureq::builder()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(10))
         .timeout_connect(std::time::Duration::from_secs(4))
         .timeout_read(std::time::Duration::from_secs(6))
         .build();
-    let response = match agent
-        .get(&url)
-        .set("Authorization", &format!("Bearer {api_key}"))
-        .set("Accept", "application/json")
-        .call()
-    {
-        Ok(response) => response,
-        Err(_) => return Vec::new(),
-    };
-    let json: Value = match response.into_json() {
-        Ok(json) => json,
-        Err(_) => return Vec::new(),
-    };
-    json.get("data")
-        .and_then(|data| data.as_array())
-        .map(|models| {
-            models
-                .iter()
-                .filter_map(|model| model.get("id").and_then(|id| id.as_str()))
-                .map(|id| id.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut request = agent.get(&url).set("Accept", "application/json");
+    if !api_key.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {api_key}"));
+    }
+    let response = request.call().map_err(|error| match error {
+        ureq::Error::Status(401 | 403, _) => "unauthorized",
+        _ => "unavailable",
+    })?;
+    if response.status() != 200 {
+        return Err("unavailable".into());
+    }
+    let json: Value = response.into_json().map_err(|_| "invalid_response")?;
+    let models = json
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or("invalid_response")?;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = models
+        .iter()
+        .filter_map(|model| model.get("id")?.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control) && seen.insert(*id))
+        .map(str::to_owned)
+        .collect();
+    if !models.is_empty() && ids.is_empty() {
+        return Err("invalid_response".into());
+    }
+    Ok(ids)
 }
 
 // ---------- 账号列表 + 绑定注入 ----------
@@ -1242,6 +1285,63 @@ pub fn launch_codex_cli() -> Result<Option<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_proxy_target_never_borrows_a_key_for_another_endpoint() {
+        let local = "http://127.0.0.1:38317";
+        for endpoint in ["", "http://127.0.0.1:38317/v1/"] {
+            let (base, key) = proxy_target(local, endpoint, "", || "local".into()).unwrap();
+            assert_eq!(proxy_base(&base), format!("{local}/v1"));
+            assert_eq!(key, "local");
+        }
+        let other = "https://example.org/custom/v1";
+        assert_eq!(proxy_target(local, other, "", || panic!()).unwrap().1, "");
+        assert_eq!(
+            proxy_target(local, other, " own ", || panic!()).unwrap().1,
+            "own"
+        );
+        for invalid in [
+            "file:///tmp",
+            "https://user@example.org",
+            "http://example.org?q=1",
+        ] {
+            assert!(proxy_target(local, invalid, "key", || panic!()).is_err());
+        }
+    }
+
+    #[test]
+    fn codex_proxy_lists_prefixed_and_future_ids_and_distinguishes_errors() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/custom/v1/", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for (code, body) in [
+                (
+                    200,
+                    r#"{"data":[{"id":" gpt-6.3-astra "},{"id":"gpt-6.3-astra"},{"id":"tenant/gpt-7"},{"id":"  "}]}"#,
+                ),
+                (200, r#"{"data":[]}"#),
+                (403, "private error"),
+                (200, r#"{"wrong":[]}"#),
+            ] {
+                let req = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.url(), "/custom/v1/models");
+                assert!(req.headers().iter().any(
+                    |h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer test-key"
+                ));
+                req.respond(tiny_http::Response::from_string(body).with_status_code(code))
+                    .unwrap();
+            }
+        });
+        let list = || fetch_proxy_codex_models(&url, "test-key");
+        assert_eq!(list().unwrap(), ["gpt-6.3-astra", "tenant/gpt-7"]);
+        assert!(list().unwrap().is_empty());
+        assert_eq!(list().unwrap_err(), "unauthorized");
+        assert_eq!(list().unwrap_err(), "invalid_response");
+        worker.join().unwrap();
+    }
 
     #[test]
     fn detects_codex_exe_under_windowsapps() {

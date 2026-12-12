@@ -759,6 +759,40 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
 }
+.agents-redesign .scheme-model-field,
+.agents-redesign .scheme-effort-field {
+  align-content: start;
+  min-width: 0;
+}
+.agents-redesign .scheme-model-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.agents-redesign .scheme-model-header span {
+  margin-right: auto;
+}
+.agents-redesign .scheme-model-header button {
+  border: none;
+  padding: 0;
+  color: var(--primary-strong);
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+.agents-redesign .scheme-model-header button:hover {
+  text-decoration: underline;
+}
+.agents-redesign .scheme-model-header button:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+.agents-redesign .scheme-model-field > input {
+  min-width: 0;
+  min-height: 38px;
+}
+.agents-redesign .scheme-model-field,
 .agents-redesign .settings-form-grid label {
   display: grid;
   gap: 7px;
@@ -1220,6 +1254,7 @@
 :root[data-theme="dark"] .agents-redesign .agent-config-panel {
   background: #20242e;
 }
+:root[data-theme="dark"] .agents-redesign .scheme-model-field,
 :root[data-theme="dark"] .agents-redesign .settings-form-grid label {
   color: #aab4c4;
 }

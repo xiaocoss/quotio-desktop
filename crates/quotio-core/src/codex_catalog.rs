@@ -1,6 +1,5 @@
-//! 从本机 Codex CLI 二进制里提取它内置的「模型目录」(model catalog),落到
-//! `~/.codex/quotio-model-catalog.json`,再由 [`crate::agent_config`] 在 Codex 的
-//! `config.toml` 里用顶层键 `model_catalog_json` 指过去。
+//! 优先使用 Codex 自己更新的 models_cache.json，缺失时提取本机 CLI 的内置模型目录。
+//! 下拉、推理档位和启动时的 model_catalog_json 使用同一来源；不改写 Codex 的缓存。
 //!
 //! **为什么需要**:Codex 的推理档位(reasoning effort)不是固定的,而是按 model slug 从
 //! 模型目录里查出来的(`ModelInfo.supported_reasoning_levels`)。官方登录时目录由服务端下发;
@@ -11,8 +10,7 @@
 //! **为什么不打包一份静态快照**:`model_catalog_json` 极可能是**替换**内置目录(Codex 的错误串
 //! "model_catalog_json path `…` must contain at least one model" 暗示它就是目录本身)。若打包的
 //! 快照比用户的 Codex 旧,新模型会被这份旧目录盖没 —— 把「少两档」换成「看不见新模型」,得不偿失。
-//! **从用户自己的 codex 二进制提取**则天然与其版本一致(替换 = 恒等,零风险),且 Codex 一升级、
-//! 二进制指纹一变就自动重新提取。**提取失败就不写这个键**,行为与从前完全一致,绝不弄丢用户的模型。
+//! 二进制目录按指纹更新，服务端目录则跟着本机 Codex 刷新。两者都不可用时跳过这个键。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,7 +48,21 @@ struct CatalogMetadata {
     candidate_fingerprints: Vec<String>,
 }
 
-/// 确保目录文件存在且与当前 codex 二进制同步,返回它的路径。
+/// 只提取模型数组，不复制缓存中的账号标识等元数据。不覆盖二进制目录及其指纹。
+fn sync_cached_catalog(source: &Path, target: &Path) -> Option<PathBuf> {
+    let mut cache: Value = serde_json::from_slice(&fs::read(source).ok()?).ok()?;
+    let catalog = serde_json::json!({ "models": cache.get_mut("models")?.take() });
+    if !is_valid_catalog(&catalog) {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&catalog).ok()?;
+    if fs::read(target).ok().as_deref() != Some(bytes.as_slice()) {
+        atomic_write(target, &bytes).ok()?;
+    }
+    Some(target.to_path_buf())
+}
+
+/// 确保目录文件存在且与本机 Codex 同步，返回它的路径。
 /// 任何一步失败都返回 `None` —— 调用方据此**跳过** `model_catalog_json`,保持旧行为。
 pub fn ensure_catalog() -> Option<PathBuf> {
     ensure_catalog_result().ok()
@@ -61,8 +73,14 @@ pub fn ensure_catalog_result() -> Result<PathBuf, String> {
     let _guard = CATALOG_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let candidates = codex_candidates();
     let target = catalog_path();
+    if let Some(path) = sync_cached_catalog(
+        &target.with_file_name("models_cache.json"),
+        &target.with_file_name("quotio-synced-model-catalog.json"),
+    ) {
+        return Ok(path);
+    }
+    let candidates = codex_candidates();
     let metadata = meta_path();
     ensure_catalog_from(&candidates, &target, &metadata)
 }
@@ -565,6 +583,10 @@ fn is_valid_catalog_text(text: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return false;
     };
+    is_valid_catalog(&value)
+}
+
+fn is_valid_catalog(value: &Value) -> bool {
     let Some(models) = value.get("models").and_then(Value::as_array) else {
         return false;
     };
@@ -638,6 +660,27 @@ pub fn toml_path_value(path: &Path) -> String {
 
 /// 某个模型支持的推理档位,按目录里的顺序(即从低到高)。
 ///
+fn read_catalog() -> Result<Value, String> {
+    let path = ensure_catalog_result()?;
+    let text = fs::read_to_string(path).map_err(|e| format!("读取 Codex 模型目录失败: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("解析 Codex 模型目录失败: {e}"))
+}
+
+pub fn visible_models() -> Result<Vec<String>, String> {
+    Ok(visible_slugs(&read_catalog()?))
+}
+
+fn visible_slugs(value: &Value) -> Vec<String> {
+    value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| matches!(model["visibility"].as_str(), Some("list") | None))
+        .filter_map(|model| model["slug"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// 让「思考程度」下拉**跟着目录走**而不是写死:不同模型档位不同(实测 gpt-5.6-sol/terra 有
 /// low…ultra 六档,luna 五档,gpt-5.5 及更早只有四档),而且 Codex 以后加新档位时无需改 Quotio。
 /// 目录取不到 / 模型不在目录里 → 返回空,调用方回退到内置的保守列表。
@@ -651,19 +694,33 @@ pub fn reasoning_levels_result(model_slug: &str) -> Result<Vec<String>, String> 
     if slug.is_empty() {
         return Ok(Vec::new());
     }
-    let path =
-        ensure_catalog_result().map_err(|error| format!("获取 Codex 模型目录失败: {error}"))?;
-    let text = fs::read_to_string(&path)
-        .map_err(|error| format!("读取 Codex 模型目录失败 {}: {error}", path.display()))?;
-    let value = serde_json::from_str::<Value>(&text)
-        .map_err(|error| format!("解析 Codex 模型目录失败 {}: {error}", path.display()))?;
-    Ok(value
+    Ok(levels_for(&read_catalog()?, slug))
+}
+
+/// 旧方案可能带有不支持的档位。只在目录明确列出档位时修正，不改写用户保存的方案。
+pub(crate) fn supported_effort(path: &Path, model: &str, requested: &str) -> Option<String> {
+    let catalog: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let levels = levels_for(&catalog, model);
+    if levels.iter().any(|level| level == requested) {
+        return None;
+    }
+    levels
+        .iter()
+        .find(|level| *level == "high")
+        .or(levels.first())
+        .cloned()
+}
+
+fn levels_for(value: &Value, slug: &str) -> Vec<String> {
+    let base = slug.rsplit('/').next().unwrap_or(slug);
+    value
         .get("models")
         .and_then(Value::as_array)
         .and_then(|models| {
             models
                 .iter()
                 .find(|m| m.get("slug").and_then(Value::as_str) == Some(slug))
+                .or_else(|| models.iter().find(|m| m["slug"].as_str() == Some(base)))
         })
         .and_then(|model| model.get("supported_reasoning_levels")?.as_array())
         .map(|levels| {
@@ -672,7 +729,7 @@ pub fn reasoning_levels_result(model_slug: &str) -> Result<Vec<String>, String> 
                 .filter_map(|level| level.get("effort")?.as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1565,6 +1622,42 @@ mod tests {
     }
 
     #[test]
+    fn synced_codex_catalog_tracks_cache_without_identity_or_hidden_suggestions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("models_cache.json");
+        let target = dir.path().join("synced.json");
+        let original = r#"{"identity":"private","models":[
+            {"slug":"gpt-next","visibility":"list","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},
+            {"slug":"gpt-old","visibility":"hide","supported_reasoning_levels":[{"effort":"low"}]}
+        ]}"#;
+        fs::write(&source, original).unwrap();
+        assert_eq!(sync_cached_catalog(&source, &target), Some(target.clone()));
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        let synced: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert!(synced.get("identity").is_none());
+        assert_eq!(visible_slugs(&synced), ["gpt-next"]);
+        assert_eq!(levels_for(&synced, "vendor/gpt-next"), ["low", "high"]);
+        assert_eq!(
+            supported_effort(&target, "gpt-next", "ultra").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            supported_effort(&target, "gpt-old", "high").as_deref(),
+            Some("low")
+        );
+        assert_eq!(supported_effort(&target, "custom", "ultra"), None);
+        fs::write(&source, NEW_MODEL).unwrap();
+        sync_cached_catalog(&source, &target).unwrap();
+        assert_eq!(
+            supported_effort(&target, "gpt-5.7", "high").as_deref(),
+            Some("medium")
+        );
+        fs::write(&source, "{").unwrap();
+        assert!(sync_cached_catalog(&source, &target).is_none());
+        assert!(is_valid_catalog_text(&fs::read_to_string(target).unwrap()));
+    }
+
+    #[test]
     fn catalog_validation_accepts_an_existing_valid_catalog() {
         assert!(is_valid_catalog_text(ONE_MODEL));
     }
@@ -1599,15 +1692,16 @@ mod tests {
         }
         assert!(!models.is_empty());
 
-        // 顺带验 reasoning_levels 这条真实路径:ensure_catalog(写盘/缓存) → 读回 → 按 slug 查。
-        let sol = reasoning_levels("gpt-5.6-sol");
-        println!("reasoning_levels(gpt-5.6-sol) = {sol:?}");
-        assert!(
-            sol.contains(&"ultra".to_string()),
-            "sol 应支持 ultra,实得 {sol:?}"
+        // 实际账号目录可能已经下架旧型号。用当前可见的模型验证同一条读取路径。
+        let visible = visible_models().expect("应能读取本机模型目录");
+        assert!(!visible.is_empty());
+        let slug = &visible[0];
+        let levels = reasoning_levels(slug);
+        assert!(!levels.is_empty());
+        println!(
+            "当前可见模型数量：{}，首项 {slug}，档位 {levels:?}",
+            visible.len()
         );
-        assert!(sol.contains(&"max".to_string()), "sol 应支持 max");
-        assert_eq!(reasoning_levels("gpt-5.5").len(), 4, "5.5 只有四档");
         assert!(
             reasoning_levels("不存在的模型").is_empty(),
             "未知模型应返回空,让前端回退"
