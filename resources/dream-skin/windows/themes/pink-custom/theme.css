@@ -638,7 +638,7 @@ html.codex-dream-skin[data-dream-theme="pink-custom"][data-dream-gallery="true"]
     margin-left: 28px !important;
   }
 
-  html.codex-dream-skin[data-dream-theme="pink-custom"] #codex-dream-skin-chrome .dream-polaroid {
+  html.codex-dream-skin[data-dream-theme="pink-custom"] #codex-dream-skin-chrome.dream-home-shell .dream-polaroid {
     display: none !important;
   }
 }

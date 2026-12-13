@@ -1,3 +1,4 @@
+use quotio_types::DreamSkinMode;
 use serde::Serialize;
 use std::path::Path;
 
@@ -25,7 +26,7 @@ const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const COMMAND_OUTPUT_LIMIT: usize = 2_000;
 
 #[cfg(target_os = "windows")]
-const START_RUNTIME_FILES: [&str; 8] = [
+const START_RUNTIME_FILES: [&str; 9] = [
     "scripts/start-dream-skin.ps1",
     "scripts/restore-dream-skin.ps1",
     "scripts/common-windows.ps1",
@@ -33,6 +34,7 @@ const START_RUNTIME_FILES: [&str; 8] = [
     "scripts/injector.mjs",
     "assets/dream-skin.css",
     "assets/renderer-inject.js",
+    "assets/renderer-enhanced.js",
     "assets/dream-reference.png",
 ];
 
@@ -149,7 +151,7 @@ pub fn validate_codex_target(executable: &Path) -> Result<(), String> {
             .to_ascii_lowercase();
         if !normalized.contains("\\windowsapps\\") {
             return Err(
-                "Dream Skin 目前仅支持 Windows 商店版 Codex；自定义/绿色版路径请关闭该开关"
+                "Dream Skin 目前仅支持 Windows 商店版 Codex；自定义/绿色版路径请选择官方原生"
                     .to_string(),
             );
         }
@@ -165,31 +167,40 @@ pub fn validate_codex_target(executable: &Path) -> Result<(), String> {
 
 /// Launch the official Store Codex with loopback CDP and wait until the
 /// vendored injector reports a verified first render.
-pub fn start(theme_id: &str) -> Result<(), String> {
+pub fn start(theme_id: &str, mode: DreamSkinMode) -> Result<DreamSkinMode, String> {
     #[cfg(target_os = "windows")]
     {
         let theme = resolve_theme(theme_id)?;
         validate_runtime_files(&START_RUNTIME_FILES)?;
         let theme_dir = powershell_compatible_path(&theme.directory);
-        run_script(
+        let output = run_script(
             "start-dream-skin.ps1",
             &[
                 "-Theme",
                 &theme.id,
                 "-ThemeDir",
                 &theme_dir,
+                "-SkinMode",
+                match mode {
+                    DreamSkinMode::Full => "full",
+                    DreamSkinMode::Enhanced => "enhanced",
+                },
                 "-RestartExisting",
                 "-NoFallbackRelaunch",
             ],
             START_TIMEOUT,
             "启用 Dream Skin",
         )?;
-        return Ok(());
+        return Ok(if output.lines().any(|line| line.trim() == "DREAM_SKIN_FALLBACK=enhanced") {
+            DreamSkinMode::Enhanced
+        } else {
+            mode
+        });
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = theme_id;
+        let _ = (theme_id, mode);
         Err("Dream Skin 启动方案目前仅支持 Windows".to_string())
     }
 }
@@ -645,13 +656,10 @@ fn explain_failure(details: &str) -> Option<&'static str> {
              在皮肤适配更新前，请先关掉该启动方案里的 Dream Skin 开关，方案本身可以正常启动。",
         );
     }
-    // 注入成功、但几何校验没过。Codex 26.730 改版后皮肤的布局锚点(整套 CSS 用写死的
-    // `.dream-home > div:first-child > …` 位置链)落到了不同的节点上,需要重新适配;
-    // 让用户知道这是皮肤没跟上版本,而不是他自己配错了什么。
+    // 校验失败也可能是资源或主题不匹配，不能一律归因于客户端更新。
     if details.contains("Dream Skin verification failed") {
         return Some(
-            "：皮肤已注入，但界面布局校验没通过 —— 当前 Codex 版本的界面结构与皮肤的布局规则不匹配（Codex 更新后改版所致，与所选主题无关）。\
-             皮肤适配更新前，请先关掉该启动方案里的 Dream Skin 开关，方案本身可以正常启动。",
+            "：皮肤未通过启动校验。可以将方案外观改为「官方原生」后重试，详情见 CodexDreamSkin 目录下的 verify.log。",
         );
     }
     if details.contains("Node.js") && details.contains("is required") {
@@ -794,8 +802,8 @@ mod tests {
         // 锚点修好之后会走到的下一个失败点:注入成功但几何校验没过。
         let verify_failed = "Dream Skin verification failed. See C:\\Users\\x\\AppData\\Local\\CodexDreamSkin\\verify.log";
         let hint = explain_failure(verify_failed).expect("校验失败要给出说明");
-        assert!(hint.contains("皮肤已注入"), "要说清楚注入是成功的,卡在布局校验");
-        assert!(hint.contains("与所选主题无关"));
+        assert!(hint.contains("官方原生"));
+        assert!(hint.contains("verify.log"));
 
         assert!(explain_failure("Node.js 22 or newer is required and was not found in PATH")
             .expect("缺 Node 要给出说明")

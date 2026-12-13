@@ -18,7 +18,7 @@ import type {
   SavedAgentConfiguration,
 } from "../../types";
 import { Select } from "../Select";
-import { Switch } from "../Switch";
+import { profileAppearance, skinSettings, type CodexAppearance } from "../../lib/codexAppearance";
 import { useT } from "../../i18n";
 import { compatibleReasoning, normalizeCodexReasoningLevels } from "../../lib/codexReasoning";
 import { CODEX_OFFLINE_MODELS, profileModelOptions, proxyFailure, type ProxyModelState } from "../../lib/codexModels";
@@ -96,7 +96,7 @@ type ProfileDraft = {
   id: string | null;
   name: string;
   launch_mode: string;
-  dream_skin_enabled: boolean;
+  appearance: CodexAppearance;
   dream_skin_theme_id: string;
   bound_account: string;
   proxy_url: string;
@@ -167,6 +167,11 @@ export function AgentsScreen({
     [appState.settings.codex_profiles],
   );
   const isWindows = appState.platform.os === "windows";
+  const appearanceLabels = {
+    native: t("agents.launch.appearanceNative"),
+    enhanced: t("agents.launch.appearanceEnhanced"),
+    full: t("agents.launch.appearanceFull"),
+  };
   const bundledDreamSkinThemes = useMemo(
     () => [
       { id: "dream", name: t("agents.launch.dreamSkinThemeDream", "梦境粉紫"), built_in: true },
@@ -377,7 +382,7 @@ export function AgentsScreen({
       id: null,
       name: "",
       launch_mode: "app",
-      dream_skin_enabled: false,
+      appearance: "native",
       dream_skin_theme_id: "dream",
       bound_account: "",
       proxy_url: appState.proxy.endpoint || "",
@@ -397,7 +402,7 @@ export function AgentsScreen({
       id: profile.id,
       name: profile.name,
       launch_mode: profile.launch_mode || "app",
-      dream_skin_enabled: profile.launch_mode === "cli" ? false : (profile.dream_skin_enabled ?? false),
+      appearance: profileAppearance(profile),
       dream_skin_theme_id: profile.dream_skin_theme_id || "dream",
       bound_account: profile.bound_account,
       proxy_url: profile.proxy_url,
@@ -458,7 +463,7 @@ export function AgentsScreen({
   }
 
   function submitProfileDraft() {
-    if (!profileDraft || modelLevelsLoading) return;
+    if (!profileDraft || modelLevelsLoading || dreamSkinImportBusy) return;
     const name = profileDraft.name.trim();
     if (!name) {
       setLaunchMsg({ ok: false, text: t("agents.launch.needName", "请填写方案名称") });
@@ -473,7 +478,7 @@ export function AgentsScreen({
       id: profileDraft.id ?? newProfileId(),
       name,
       launch_mode: launchMode,
-      dream_skin_enabled: launchMode === "cli" ? false : profileDraft.dream_skin_enabled,
+      ...skinSettings(launchMode, profileDraft.appearance),
       dream_skin_theme_id: profileDraft.dream_skin_theme_id || "dream",
       bound_account: profileDraft.bound_account,
       proxy_url: profileDraft.proxy_url.trim(),
@@ -640,6 +645,10 @@ export function AgentsScreen({
             {codexProfiles.map((profile) => {
               const isRunning = running(profile.id);
               const isStarting = startingId === profile.id;
+              const appearance = profileAppearance(profile);
+              const skinLabel = isWindows && appearance !== "native"
+                ? `${appearanceLabels[appearance]} · ${dreamSkinThemeLabel(profile.dream_skin_theme_id)}`
+                : null;
               const keyIssue = codexKeyIssue(profile);
               const pending = pendingStart?.profile.id === profile.id ? pendingStart : null;
               const flowEndpoint = (profile.proxy_url || appState.proxy.endpoint || "127.0.0.1:28317").replace(
@@ -668,11 +677,7 @@ export function AgentsScreen({
                             {t("agents.launch.keyWarnBadge", "⚠ 密钥未绑 Codex")}
                           </span>
                         ) : null}
-                        {isWindows && profile.launch_mode !== "cli" && (profile.dream_skin_enabled ?? false) ? (
-                          <span className="badge dream-skin">
-                            {t("agents.launch.dreamSkinBadge", "Dream Skin")} · {dreamSkinThemeLabel(profile.dream_skin_theme_id)}
-                          </span>
-                        ) : null}
+                        {skinLabel ? <span className="badge dream-skin">{skinLabel}</span> : null}
                       </div>
                       <div className="scheme-sub">
                         {reasoningLabel(profile.reasoning)} ·{" "}
@@ -701,7 +706,7 @@ export function AgentsScreen({
                       <span className="rose-flow-icon"><Icon name="play" /></span>
                       <span className="rose-flow-copy">
                         <strong>{t("agents.launch.entry", "入口")}</strong>
-                        <small>{t("agents.launch.appRequest", "应用请求")}</small>
+                        <small title={skinLabel ?? undefined}>{skinLabel ?? t("agents.launch.appRequest", "应用请求")}</small>
                       </span>
                     </div>
                     <span className="rose-flow-link" />
@@ -834,30 +839,28 @@ export function AgentsScreen({
                 />
               </label>
               {isWindows && profileDraft.launch_mode === "app" ? (
-                <div className="dream-skin-option">
-                  <div className="dream-skin-copy">
-                    <strong>{t("agents.launch.dreamSkin", "Dream Skin")}</strong>
-                    <small>
-                      {t(
-                        "agents.launch.dreamSkinDesc",
-                        "当前 Windows 版要求商店版 Codex 与 Node.js 22+；macOS 使用原项目的独立运行时。启用期间会开放本机回环调试端口。",
-                      )}
-                    </small>
+                <div className="dream-skin-option" role="group" aria-label={t("agents.launch.appearance")}>
+                  <strong>{t("agents.launch.appearance")}</strong>
+                  <div className="dream-skin-modes">
+                    {(["native", "enhanced", "full"] as const).map((appearance) => (
+                      <button
+                        key={appearance}
+                        type="button"
+                        aria-pressed={profileDraft.appearance === appearance}
+                        onClick={() => setProfileDraft((draft) => draft && { ...draft, appearance })}
+                      >
+                        {appearanceLabels[appearance]}
+                      </button>
+                    ))}
                   </div>
-                  <Switch
-                    on={profileDraft.dream_skin_enabled}
-                    label={t("agents.launch.dreamSkin", "Dream Skin")}
-                    onChange={() =>
-                      setProfileDraft((draft) =>
-                        draft ? { ...draft, dream_skin_enabled: !draft.dream_skin_enabled } : draft,
-                      )
-                    }
-                  />
+                  <small>{t(`agents.launch.appearanceHint.${profileDraft.appearance}`)}</small>
                 </div>
               ) : null}
-              {isWindows && profileDraft.launch_mode === "app" && profileDraft.dream_skin_enabled ? (
-                <label className="dream-skin-theme-field">
-                  {t("agents.launch.dreamSkinTheme", "皮肤主题")}
+              {isWindows && profileDraft.launch_mode === "app" && profileDraft.appearance !== "native" ? (
+                <div className="dream-skin-theme-field" role="group" aria-labelledby="dream-skin-theme-label">
+                  <strong id="dream-skin-theme-label">
+                    {profileDraft.appearance === "enhanced" ? t("agents.launch.wallpaper") : t("agents.launch.dreamSkinTheme")}
+                  </strong>
                   <div className="dream-skin-theme-controls">
                     <Select
                       value={profileDraft.dream_skin_theme_id}
@@ -878,12 +881,9 @@ export function AgentsScreen({
                     </button>
                   </div>
                   <span className="codex-reasoning-status">
-                    {t(
-                      "agents.launch.dreamSkinThemeHint",
-                      "可导入 PNG、JPEG、WebP（最大 16 MB）；文件名会作为主题名。停止当前方案后切换，下次启动生效。",
-                    )}
+                    {t("agents.launch.skinRuntimeHint")}
                   </span>
-                </label>
+                </div>
               ) : null}
               <label>
                 {t("agents.launch.account", "绑定账号")}
@@ -988,7 +988,7 @@ export function AgentsScreen({
               {t("agents.launch.accountHint", "绑定账号仅用于让应用登录启动；实际调用走代理，该账号本身不耗额度。")}
             </p>
             <div className="inline-actions">
-              <button className="primary-action" type="button" disabled={modelLevelsLoading} onClick={submitProfileDraft}>
+                <button className="primary-action" type="button" disabled={modelLevelsLoading || dreamSkinImportBusy} onClick={submitProfileDraft}>
                 {t("agents.launch.saveProfile", "保存方案")}
               </button>
               <button className="secondary-action" type="button" onClick={() => setProfileDraft(null)}>

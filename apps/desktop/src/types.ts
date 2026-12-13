@@ -103,6 +103,8 @@ export type CodexLaunchProfile = {
   launch_mode: string; // app / cli
   // Optional only for compatibility with old persisted/mock payloads; missing = disabled.
   dream_skin_enabled?: boolean;
+  // Enabled profiles without a mode predate wallpaper-only skins.
+  dream_skin_mode?: "full" | "enhanced";
   // Missing legacy value falls back to the bundled dream theme.
   dream_skin_theme_id?: string;
   bound_account: string;

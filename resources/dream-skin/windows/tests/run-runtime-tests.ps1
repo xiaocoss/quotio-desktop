@@ -90,8 +90,8 @@ try {
   if ($renderer.Contains('const artUrl = previous?.artUrl ||')) {
     throw 'Dream Skin still reuses the previous theme image when switching themes.'
   }
-  if (-not $renderer.Contains('brandTitle.textContent') -or
-    -not $renderer.Contains('signature.textContent')) {
+  if (-not $renderer.Contains('syncText(brandTitle,') -or
+    -not $renderer.Contains('syncText(signature,')) {
     throw 'Dream Skin chrome branding is not refreshed when switching themes.'
   }
   $baseCss = Read-DreamSkinUtf8File -Path (Join-Path $Root 'assets\dream-skin.css')
@@ -100,8 +100,32 @@ try {
   }
 
   $node = Get-DreamSkinNodeRuntime
+  $result = @{
+    installed = $true; version = 'test'; expectedVersion = 'test'; theme = 'pink-custom'
+    stylePresent = $true; chromePresent = $true; chromePointerEvents = 'none'; surfacePresent = $true
+    sidebar = @{ width = 260 }; homePresent = $true; composer = @{ width = 1088 }
+    homeStructurePass = $false; pinkCompositionGeometry = $false; pass = $false
+  }
+  $report = @{ mode = 'verify'; port = 9335; targets = @(@{ result = $result }) }
+  if (-not (Test-DreamSkinLayoutFailure -Report ($report | ConvertTo-Json -Depth 8) -Port 9335)) {
+    throw 'A verified pink home layout mismatch should allow a wallpaper retry.'
+  }
+  foreach ($key in @('installed', 'version', 'theme', 'stylePresent', 'chromePresent', 'homePresent', 'composer')) {
+    $original = $result[$key]
+    $result[$key] = $null
+    if (Test-DreamSkinLayoutFailure -Report ($report | ConvertTo-Json -Depth 8) -Port 9335) {
+      throw "Unsafe wallpaper retry when missing: $key"
+    }
+    $result[$key] = $original
+  }
+  if ((Test-DreamSkinLayoutFailure -Report ($report | ConvertTo-Json -Depth 8) -Port 9336) -or
+      (Test-DreamSkinLayoutFailure -Report 'invalid' -Port 9335)) {
+    throw 'A mismatched port or invalid report must not trigger wallpaper retry.'
+  }
   & $node.Path (Join-Path $Root 'scripts\injector.mjs') --self-test *> $null
   if ($LASTEXITCODE -ne 0) { throw 'Injector CDP self-test failed.' }
+  & $node.Path (Join-Path $Root 'tests\enhanced.test.mjs')
+  if ($LASTEXITCODE -ne 0) { throw 'Enhanced wallpaper lifecycle test failed.' }
   foreach ($themeDir in Get-ChildItem (Join-Path $Root 'themes') -Directory) {
     $theme = $themeDir.Name
     $themeConfig = (Read-DreamSkinUtf8File -Path (Join-Path $themeDir.FullName 'theme.json')) | ConvertFrom-Json
@@ -120,6 +144,8 @@ try {
     }
     & $node.Path (Join-Path $Root 'scripts\injector.mjs') --check-payload --theme-dir $themeDir.FullName *> $null
     if ($LASTEXITCODE -ne 0) { throw "Injector payload test failed for theme: $theme" }
+    & $node.Path (Join-Path $Root 'scripts\injector.mjs') --check-payload --skin-mode enhanced --theme-dir $themeDir.FullName *> $null
+    if ($LASTEXITCODE -ne 0) { throw "Enhanced wallpaper test failed for theme: $theme" }
   }
 
   $customThemeDir = Join-Path $temporaryRoot 'user-test-theme'
@@ -136,6 +162,8 @@ try {
   Write-DreamSkinUtf8FileAtomically -Path (Join-Path $customThemeDir 'theme.css') -Content ':root.codex-dream-skin { --dream-theme-name: "user-test"; }'
   & $node.Path (Join-Path $Root 'scripts\injector.mjs') --check-payload --theme-dir $customThemeDir *> $null
   if ($LASTEXITCODE -ne 0) { throw 'Injector payload test failed for a generated user theme.' }
+  & $node.Path (Join-Path $Root 'scripts\injector.mjs') --check-payload --skin-mode enhanced --theme-dir $customThemeDir *> $null
+  if ($LASTEXITCODE -ne 0) { throw 'Enhanced wallpaper test failed for a generated user theme.' }
 
   Write-Host 'PASS: Quotio Dream Skin runtime, atomic state writes, payload, and launch ownership.'
 } finally {

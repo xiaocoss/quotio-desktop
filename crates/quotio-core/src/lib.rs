@@ -1400,6 +1400,7 @@ impl AppCore {
 
             let use_dream_skin =
                 mode == "app" && profile.dream_skin_enabled && cfg!(target_os = "windows");
+            let mut skin_fallback = false;
             let pid = if mode == "cli" {
                 codex_launch::launch_codex_cli().map_err(ManagementCoreError::Unavailable)?
             } else {
@@ -1407,7 +1408,11 @@ impl AppCore {
                 if use_dream_skin {
                     dream_skin::validate_codex_target(&exe)
                         .map_err(ManagementCoreError::Unavailable)?;
-                    if let Err(error) = dream_skin::start(&profile.dream_skin_theme_id) {
+                    let active_mode = dream_skin::start(
+                        &profile.dream_skin_theme_id,
+                        profile.dream_skin_mode,
+                    )
+                    .map_err(|error| {
                         codex_launch::close_codex_app();
                         thread::sleep(Duration::from_millis(400));
                         if let Err(cleanup_error) = dream_skin::cleanup_if_present() {
@@ -1415,8 +1420,9 @@ impl AppCore {
                                 "[codex_start] Dream Skin 启动失败后的清理也失败: {cleanup_error}"
                             );
                         }
-                        return Err(ManagementCoreError::Unavailable(error));
-                    }
+                        ManagementCoreError::Unavailable(error)
+                    })?;
+                    skin_fallback = active_mode != profile.dream_skin_mode;
                     None
                 } else {
                     codex_launch::launch_codex_app(&exe)
@@ -1441,6 +1447,8 @@ impl AppCore {
             self.codex_cleanup_pending = false;
             Ok(if mode == "cli" {
                 "已在终端启动 Codex（停止会还原配置）".to_string()
+            } else if skin_fallback {
+                "已启动 Codex。完整定制未通过首页布局校验，本次已切换为「官方增强」，保留主题壁纸。".to_string()
             } else if use_dream_skin {
                 "已启动 Codex 应用并启用 Dream Skin".to_string()
             } else {
@@ -3443,6 +3451,7 @@ fn migrate_codex_profiles(settings: &mut AppSettings) {
             reasoning,
             api_key: settings.codex_api_key.trim().to_string(),
             dream_skin_enabled: false,
+            dream_skin_mode: Default::default(),
             dream_skin_theme_id: dream_skin::DEFAULT_THEME_ID.to_string(),
         });
     // 清空旧平铺字段：迁移后以 codex_profiles 为唯一数据源。

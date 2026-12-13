@@ -800,35 +800,56 @@
   font-size: 12px;
   font-weight: 780;
 }
-.agents-redesign .dream-skin-option {
-  min-height: 58px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  padding: 9px 12px;
-  background: rgba(124, 92, 230, 0.06);
-  border: 1px solid rgba(124, 92, 230, 0.18);
-  border-radius: 10px;
-}
-.agents-redesign .dream-skin-copy {
+.agents-redesign .dream-skin-option,
+.agents-redesign .dream-skin-theme-field {
   min-width: 0;
   display: grid;
-  gap: 3px;
+  align-content: start;
+  gap: 7px;
 }
-.agents-redesign .dream-skin-copy strong {
+.agents-redesign .dream-skin-option strong,
+.agents-redesign .dream-skin-theme-field strong {
   color: #475569;
   font-size: 12px;
   font-weight: 800;
 }
-.agents-redesign .dream-skin-copy small {
+.agents-redesign .dream-skin-option small {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
   font-weight: 620;
 }
-.agents-redesign .dream-skin-option .switch--on {
-  background: #7c5ce6;
+.agents-redesign .dream-skin-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  background: color-mix(in srgb, var(--muted) 9%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.agents-redesign .dream-skin-modes button {
+  padding: 5px 2px;
+  min-height: 30px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 680;
+  cursor: pointer;
+}
+.agents-redesign .dream-skin-modes button:hover {
+  color: var(--text);
+}
+.agents-redesign .dream-skin-modes button[aria-pressed="true"] {
+  color: var(--primary-strong);
+  background: color-mix(in srgb, var(--primary) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 24%, transparent);
+}
+:root[data-theme="dark"] .agents-redesign .dream-skin-modes button[aria-pressed="true"] {
+  color: #a9caff;
 }
 .agents-redesign .dream-skin-theme-controls {
   display: grid;
@@ -1184,11 +1205,8 @@
 :root[data-theme="dark"] .agents-redesign .field-value {
   color: #c3cbd8;
 }
-:root[data-theme="dark"] .agents-redesign .dream-skin-option {
-  background: rgba(139, 115, 255, 0.1);
-  border-color: rgba(184, 168, 255, 0.2);
-}
-:root[data-theme="dark"] .agents-redesign .dream-skin-copy strong {
+:root[data-theme="dark"] .agents-redesign .dream-skin-option strong,
+:root[data-theme="dark"] .agents-redesign .dream-skin-theme-field strong {
   color: #d8dce5;
 }
 

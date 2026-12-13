@@ -14,7 +14,7 @@ type SelectProps = {
 };
 
 /** 展开时菜单在视口里的固定坐标(右对齐按钮右边缘)。 */
-type MenuPos = { top: number; right: number; minWidth: number };
+type MenuPos = { top?: number; bottom?: number; right: number; minWidth: number; maxHeight: number };
 
 /// A custom dropdown whose popup is fully styled (unlike a native <select>,
 /// whose option list is OS-rendered and can't be themed).
@@ -35,8 +35,16 @@ export function Select({ value, options, onChange, disabled = false, className, 
     const button = rootRef.current?.querySelector("button");
     if (!button) return;
     const rect = button.getBoundingClientRect();
+    // Long lists (including the wallpaper picker) must fit inside the viewport
+    // even while the launch form scrolls or the window is resized.
+    const above = Math.max(0, rect.top - 13);
+    const below = Math.max(0, window.innerHeight - rect.bottom - 13);
+    const limit = Math.min(320, window.innerHeight * 0.6);
+    const menuHeight = menuRef.current ? menuRef.current.scrollHeight + 2 : limit;
+    const openAbove = below < Math.min(limit, menuHeight) && above > below;
     setPos({
-      top: rect.bottom + 5,
+      ...(openAbove ? { bottom: window.innerHeight - rect.top + 5 } : { top: rect.bottom + 5 }),
+      maxHeight: Math.min(limit, openAbove ? above : below),
       right: Math.max(0, window.innerWidth - rect.right),
       minWidth: rect.width,
     });
@@ -49,7 +57,7 @@ export function Select({ value, options, onChange, disabled = false, className, 
       return;
     }
     reposition();
-  }, [open, reposition]);
+  }, [open, reposition, options.length, !!pos]);
 
   useEffect(() => {
     if (!open) return;
@@ -85,7 +93,7 @@ export function Select({ value, options, onChange, disabled = false, className, 
             ref={menuRef}
             className="qselect-menu"
             role="listbox"
-            style={{ top: pos.top, right: pos.right, minWidth: pos.minWidth }}
+            style={pos}
           >
             {options.map((option) => {
               const active = option.value === value;

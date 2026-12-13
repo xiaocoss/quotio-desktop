@@ -2,8 +2,8 @@
   const STATE_KEY = "__CODEX_DREAM_SKIN_STATE__";
   const STYLE_ID = "codex-dream-skin-style";
   const CHROME_ID = "codex-dream-skin-chrome";
-  const SKIN_VERSION = "1.1.5";
-  const STYLE_VERSION = "6";
+  const SKIN_VERSION = __DREAM_VERSION_JSON__;
+  const STYLE_VERSION = "7";
   const PINK_PLACEHOLDER = "随心输入，让灵感陪你一起写代码吧～";
   window.__CODEX_DREAM_SKIN_DISABLED__ = false;
 
@@ -288,6 +288,9 @@
     });
   };
 
+  // Enhanced mode only owns its stylesheet and blob. Release both before
+  // installing the full layout, even if the selected theme ID is unchanged.
+  if (window[STATE_KEY]?.mode === "enhanced") window[STATE_KEY].cleanup();
   const previous = window[STATE_KEY];
   if (previous?.observer) previous.observer.disconnect();
   if (previous?.layoutObserver) previous.layoutObserver.disconnect();
@@ -379,7 +382,8 @@
     const shellMain = resolveShellMain();
     observeLayoutTargets(shellMain);
     const sidebar = document.querySelector("aside.app-shell-left-panel");
-    const home = document.querySelector('[role="main"]:has([data-testid="home-icon"])');
+    const homeSelector = '[role="main"]:has([data-testid="home-icon"])';
+    const home = shellMain?.matches(homeSelector) ? shellMain : shellMain?.querySelector(homeSelector) || null;
     for (const candidate of document.querySelectorAll('[role="main"].dream-home')) {
       if (candidate !== home) candidate.classList.remove("dream-home");
     }
@@ -388,19 +392,50 @@
     for (const className of MANAGED_CLASSES) {
       document.querySelectorAll(`.${className}`).forEach((node) => node.classList.remove(className));
     }
+    clearManagedInlineStyles();
+    restoreManagedText();
 
     // 沿标题容器逐层下钻,不能用 firstElementChild:Codex 26.730 在 home 首位插了个
     // 塌陷的横幅占位(div.home-banners,高 0),按位置取会整条走进死枝 —— 而且随后还会给
     // 它设 min-height:100% 的内联样式,把真正的内容整块顶到视口外(表现为主区域全空)。
     const HOME_HEAD = '[data-feature="game-source"]';
     const stepDown = (node) => node?.querySelector(`:scope > div:has(${HOME_HEAD})`) || null;
-    const homeFlow = stepDown(home) || home?.firstElementChild || null;
-    const homeStage = stepDown(homeFlow) || homeFlow?.firstElementChild || null;
-    const hero = stepDown(homeStage) || homeStage?.firstElementChild || null;
-    const heroCopy = hero?.querySelector('[data-feature="game-source"]') || null;
+    const pink = theme?.id === "pink-custom";
+    const homeFlow = stepDown(home) || (!pink && home?.firstElementChild) || null;
+    const homeStage = stepDown(homeFlow) || (!pink && homeFlow?.firstElementChild) || null;
+    const nativeHero = stepDown(homeStage) || (!pink && homeStage?.firstElementChild) || null;
+    const composer = home?.querySelector("[data-composer-surface-variant], .composer-surface-chrome") || null;
     let suggestions = home?.querySelector(".group\\/home-suggestions:not(.dream-fallback-suggestions)") || null;
+    // Some home variants render a zero-sized heading or an empty suggestions
+    // shell. Own just the panel in that case, never move the native editor.
+    const nativeBox = nativeHero?.getBoundingClientRect();
+    const needsPanel = pink && home && composer && (
+      !nativeBox?.width || !nativeBox.height || nativeHero.contains(composer) ||
+      !nativeHero.children[1]?.contains(suggestions) ||
+      suggestions?.querySelectorAll("button").length !== 4
+    );
+    let panel = home?.querySelector(":scope > .dream-compat-hero");
+    for (const old of document.querySelectorAll(".dream-compat-hero")) {
+      if (!needsPanel || old !== panel) old.remove();
+    }
+    if (needsPanel) {
+      if (!panel) {
+        panel = document.createElement("section");
+        panel.className = "dream-compat-hero";
+        panel.innerHTML = '<div><div class="dream-compat-heading"></div></div>';
+        home.appendChild(panel);
+      }
+      if (getComputedStyle(home).position === "static") setManagedInlineStyles(home, { position: "relative" });
+      const heading = nativeHero && !nativeHero.contains(composer)
+        ? nativeHero : home.querySelector(HOME_HEAD) || home.querySelector('[data-testid="home-icon"]');
+      if (!heading?.contains(composer)) setManagedInlineStyles(heading, { display: "none" });
+      if (!suggestions?.contains(composer)) setManagedInlineStyles(suggestions, { display: "none" });
+      suggestions = null;
+    }
+    const hero = needsPanel ? panel : nativeHero;
+    const heroCopy = hero?.querySelector('[data-feature="game-source"], .dream-compat-heading') || null;
     let fallbackFrame = hero?.querySelector(":scope > .dream-fallback-frame") || null;
-    if (theme?.id === "pink-custom" && home && hero && !suggestions) {
+    if (needsPanel) {
       if (!fallbackFrame) {
         const labels = [
           "探索并理解代码",
@@ -411,8 +446,18 @@
         fallbackFrame = document.createElement("div");
         fallbackFrame.className = "dream-fallback-frame";
         fallbackFrame.innerHTML = `<section class="group/home-suggestions dream-fallback-suggestions"><div><div>${labels.map((label) => `
-          <div><button type="button" tabindex="-1"><span><span></span></span><span><span>${escapeHtml(label)}</span></span></button></div>`).join("")}
+          <div><button type="button"><span><span></span></span><span><span>${escapeHtml(label)}</span></span></button></div>`).join("")}
         </div></div></section>`;
+        fallbackFrame.addEventListener("click", (event) => {
+          const button = event.target.closest("button");
+          const editor = home.querySelector('.dream-home-composer .ProseMirror[contenteditable="true"]');
+          if (!button || !editor) return;
+          editor.focus({ preventScroll: true });
+          if (document.activeElement === editor && !editor.textContent.trim() &&
+              !editor.querySelector('[contenteditable="false"], img') && document.getSelection()?.isCollapsed) {
+            document.execCommand("insertText", false, button.textContent.trim());
+          }
+        });
         hero.appendChild(fallbackFrame);
       }
       suggestions = fallbackFrame.querySelector(".dream-fallback-suggestions");
@@ -422,16 +467,18 @@
     }
     const projectSelector = home?.querySelector(".group\\/project-selector") || null;
     const projectPanel = projectSelector?.closest("div:has(> .horizontal-scroll-fade-mask)") || null;
-    // 新版 Codex 用 data-composer-surface-variant 承载输入框外框(旧版是 .composer-surface-chrome)。
-    // 这里查不到会连带丢掉:占位符替换、composer 轨道定位、以及依赖它几何的拍立得落位。
-    const composer = home?.querySelector("[data-composer-surface-variant], .composer-surface-chrome") || null;
     const placeholder = composer?.querySelector("p[data-placeholder]") || null;
     let composerRail = composer?.parentElement || null;
     while (composerRail && composerRail !== home &&
       !composerRail.classList.contains("max-w-(--thread-content-max-width)")) {
       composerRail = composerRail.parentElement;
     }
-    if (composerRail === home) composerRail = null;
+    if (composerRail === home || composerRail?.contains(hero) || composerRail?.contains(nativeHero)) composerRail = null;
+    if (!composerRail && composer && theme?.id === "pink-custom") {
+      const parent = composer.parentElement;
+      composerRail = parent !== home && parent !== homeFlow && parent !== homeStage &&
+        !parent.contains(nativeHero) && parent.getBoundingClientRect().width ? parent : composer;
+    }
     const homeHeader = shellMain?.querySelector(SHELL_HEADER_SELECTOR) || null;
     // 语义部件:主题 CSS 用 [data-ds-part="..."] 选中它们,不必再跟着 Codex 的类名/层级跑。
     tagThemeParts({
@@ -476,8 +523,6 @@
       }
     }
 
-    clearManagedInlineStyles();
-    restoreManagedText();
     if (theme?.id === "pink-custom") {
       const sidebarBox = sidebar?.getBoundingClientRect() || null;
       const shellMainBox = shellMain?.getBoundingClientRect() || null;
@@ -493,7 +538,7 @@
     if (theme?.id === "pink-custom" && hero) {
       const homeBox = home?.getBoundingClientRect() || null;
       const flowBox = homeFlow?.getBoundingClientRect() || null;
-      const widthScale = flowBox?.width ? flowBox.width / PINK_LAYOUT.flowWidth : 1;
+      const widthScale = (flowBox?.width || homeBox.width) / PINK_LAYOUT.flowWidth;
       const heightScale = homeBox?.height ? homeBox.height / PINK_LAYOUT.homeHeight : 1;
       const layoutScale = Math.max(.78, Math.min(2.4, widthScale, heightScale));
       const px = (value) => scaledCssLength(value, layoutScale);
@@ -533,7 +578,7 @@
         "--pink-card-heart-bottom": px(PINK_LAYOUT.cardHeartBottom),
         "--pink-card-heart-width": px(PINK_LAYOUT.cardHeartWidth),
         "--pink-card-heart-height": px(PINK_LAYOUT.cardHeartHeight),
-        "--pink-composer-min-height": px(PINK_LAYOUT.composerMinHeight),
+        "--pink-composer-min-height": "0px",
         "--pink-project-height": px(PINK_LAYOUT.projectHeight),
         "--pink-project-label-left": px(PINK_LAYOUT.projectLabelLeft),
         "--pink-project-label-top": px(PINK_LAYOUT.projectLabelTop),
@@ -559,6 +604,13 @@
         "column-gap": px(PINK_LAYOUT.flowGap),
       });
       setManagedInlineStyles(hero, {
+        ...(needsPanel ? {
+          position: "absolute",
+          top: px(PINK_LAYOUT.flowTop),
+          left: "50%",
+          transform: "translateX(-50%)",
+          "z-index": "4",
+        } : {}),
         width: px(PINK_LAYOUT.heroWidth),
         "max-width": px(PINK_LAYOUT.heroWidth),
         height: px(PINK_LAYOUT.heroHeight),
@@ -584,8 +636,8 @@
         const heroArtImg = document.createElement("div");
         heroArtImg.className = "dream-hero-art-img";
         heroArt.append(heroArtImg);
+        hero.append(heroArt);
       }
-      hero.append(heroArt);
       // 全局查找而不是 hero 的直接子节点: 下面 chrome 那段会把它移出 hero(躲开滚动容器
       // 的裁剪),再按 :scope 找就永远找不到,于是每次 ensure 都会多建一个,残留节点还会
       // 顶替掉真正被定位的那个。
@@ -606,7 +658,7 @@
       });
       setManagedInlineStyles(suggestionFrame, {
         position: "absolute",
-        "z-index": "2",
+        "z-index": "4",
         left: px(PINK_LAYOUT.cardFrameLeft),
         right: px(PINK_LAYOUT.cardFrameRight),
         width: "auto",
@@ -620,7 +672,10 @@
       });
       setManagedInlineStyles(suggestions, { width: "100%", height: "100%", "align-items": "stretch" });
       setManagedInlineStyles(suggestionViewport, { width: "100%", height: "100%" });
-      setManagedInlineStyles(suggestionGrid, { width: "100%", height: "100%", "align-items": "stretch" });
+      setManagedInlineStyles(suggestionGrid, {
+        display: "grid", "grid-template-columns": "repeat(4, minmax(0, 1fr))",
+        gap: px(PINK_LAYOUT.cardGridGap), width: "100%", height: "100%", "align-items": "stretch",
+      });
       suggestionGrid?.querySelectorAll(":scope > div").forEach((cardFrame) => {
         setManagedInlineStyles(cardFrame, { width: "100%", height: "100%", "min-width": "0" });
       });
@@ -628,26 +683,23 @@
         setManagedInlineStyles(button, { width: "100%", height: "100%", "min-width": "0", "min-height": "0" });
       });
       if (shellMain && composerRail) {
-        const heroBox = hero.getBoundingClientRect();
-        const scaledFlowBox = homeFlow?.getBoundingClientRect() || homeBox;
-        const nativeRailBox = composerRail.getBoundingClientRect();
         const railWidth = Math.round(PINK_LAYOUT.composerWidth * layoutScale);
-        const railLeft = Math.round(Math.max(0,
-          heroBox.left - scaledFlowBox.left + (PINK_LAYOUT.railOffsetX * layoutScale)));
-        const railShift = Math.round((heroBox.bottom + (10 * layoutScale)) - nativeRailBox.top);
         setManagedInlineStyles(composerRail, {
           position: "relative",
           width: `${railWidth}px`,
           "max-width": `${railWidth}px`,
           left: "auto",
           top: "auto",
-          "margin-left": `${railLeft}px`,
+          "margin-left": "auto",
           "margin-right": "auto",
           "padding-left": "0",
           "padding-right": "0",
-          transform: `translateY(${railShift}px)`,
+          transform: "none",
           "z-index": "6",
         });
+        if (composerRail !== composer) {
+          setManagedInlineStyles(composer, { width: `${railWidth}px`, "max-width": "none" });
+        }
         setManagedInlineStyles(projectPanel, {
           width: "100%",
           height: px(PINK_LAYOUT.projectHeight),
@@ -678,16 +730,13 @@
               (PINK_LAYOUT.composerBottomGap * layoutScale))
           : Math.round(PINK_LAYOUT.composerMinHeight * layoutScale);
         updateManagedInlineStyle(root, "--pink-composer-min-height", `${composerMinHeight}px`);
-        setManagedInlineStyles(composer, {
-          width: "100%",
-          "min-height": `${composerMinHeight}px`,
-        });
-        if (composer) {
-          const desiredComposerTop = heroBox.bottom + (PINK_LAYOUT.composerTopOffset * layoutScale);
-          const composerTop = composer.getBoundingClientRect().top;
-          const correctedShift = Math.round(railShift + desiredComposerTop - composerTop);
-          updateManagedInlineStyle(composerRail, "transform", `translateY(${correctedShift}px)`);
-        }
+        // Measure after width and height changes: the new shell can center
+        // the editor inside a narrower wrapper and no longer uses the old rail.
+        const heroBox = hero.getBoundingClientRect();
+        const editorBox = composer.getBoundingClientRect();
+        const dx = Math.round(heroBox.left + PINK_LAYOUT.railOffsetX * layoutScale - editorBox.left);
+        const dy = Math.round(heroBox.bottom + PINK_LAYOUT.composerTopOffset * layoutScale - editorBox.top);
+        updateManagedInlineStyle(composerRail, "transform", `translate(${dx}px, ${dy}px)`);
       }
       if (placeholder) {
         placeholder.dataset.dreamPlaceholderOriginal = placeholder.getAttribute("data-placeholder") || "";
@@ -718,9 +767,12 @@
     const brandTitle = chrome.querySelector(".dream-brand b");
     const brandSubtitle = chrome.querySelector(".dream-brand small");
     const signature = chrome.querySelector(".dream-signature");
-    if (brandTitle) brandTitle.textContent = theme?.brandTitle || "Quotio Dream Skin";
-    if (brandSubtitle) brandSubtitle.textContent = `${theme?.brandSubtitle || "CODEX THEME"} ✦`;
-    if (signature) signature.textContent = theme?.signature || theme?.name || "Dream ♡";
+    const syncText = (node, text) => {
+      if (node && node.textContent !== text) node.textContent = text;
+    };
+    syncText(brandTitle, theme?.brandTitle || "Quotio Dream Skin");
+    syncText(brandSubtitle, `${theme?.brandSubtitle || "CODEX THEME"} ✦`);
+    syncText(signature, theme?.signature || theme?.name || "Dream ♡");
     const shellBox = shellMain.getBoundingClientRect();
     chrome.style.left = `${Math.round(shellBox.left)}px`;
     chrome.style.top = `${Math.round(shellBox.top)}px`;
@@ -805,6 +857,7 @@
     }
     document.querySelectorAll("[data-dream-card]").forEach((node) => delete node.dataset.dreamCard);
     document.querySelectorAll(".dream-fallback-frame").forEach((node) => node.remove());
+    document.querySelectorAll(".dream-compat-hero").forEach((node) => node.remove());
     document.querySelectorAll(".dream-hero-art").forEach((node) => node.remove());
     document.querySelectorAll(".dream-hero-peek").forEach((node) => node.remove());
     clearManagedInlineStyles();
@@ -870,6 +923,7 @@
   const resizeHandler = scheduleLayoutEnsure;
   window.addEventListener("resize", resizeHandler, { passive: true });
   window[STATE_KEY] = {
+    mode: "full",
     ensure,
     cleanup,
     observer,

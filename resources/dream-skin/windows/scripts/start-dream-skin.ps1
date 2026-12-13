@@ -4,6 +4,8 @@ param(
   [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')]
   [string]$Theme = 'dream',
   [string]$ThemeDir,
+  [ValidateSet('full', 'enhanced')]
+  [string]$SkinMode = 'full',
   [switch]$RestartExisting,
   [switch]$PromptRestart,
   [string]$ProfilePath,
@@ -182,50 +184,71 @@ try {
     Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue
     Exit-DreamSkinOperationLock -Mutex $operationLock
     $operationLock = $null
-    & $node.Path $Injector --watch --port $Port --browser-id $cdpIdentity.BrowserId --theme-dir $ThemeDir
+    & $node.Path $Injector --watch --port $Port --browser-id $cdpIdentity.BrowserId --theme-dir $ThemeDir --skin-mode $SkinMode
     exit $LASTEXITCODE
   }
 
   $state = $null
   $daemon = $null
   try {
-    $injectorArgs = @((ConvertTo-DreamSkinProcessArgument -Value $Injector), '--watch', '--port', "$Port",
-      '--browser-id', $cdpIdentity.BrowserId, '--theme-dir',
-      (ConvertTo-DreamSkinProcessArgument -Value $ThemeDir))
-    $daemon = Start-Process -FilePath $node.Path -ArgumentList $injectorArgs -WindowStyle Hidden -PassThru `
-      -RedirectStandardOutput $StdoutPath -RedirectStandardError $StderrPath
-    Start-Sleep -Milliseconds 500
-    if ($daemon.HasExited) { throw "The injector exited during startup. See $StderrPath" }
+    $requestedMode = $SkinMode
+    while ($true) {
+      $injectorArgs = @((ConvertTo-DreamSkinProcessArgument -Value $Injector), '--watch', '--port', "$Port",
+        '--browser-id', $cdpIdentity.BrowserId, '--theme-dir',
+        (ConvertTo-DreamSkinProcessArgument -Value $ThemeDir), '--skin-mode', $SkinMode)
+      $daemon = Start-Process -FilePath $node.Path -ArgumentList $injectorArgs -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $StdoutPath -RedirectStandardError $StderrPath
+      Start-Sleep -Milliseconds 500
+      if ($daemon.HasExited) { throw "The injector exited during startup. See $StderrPath" }
 
-    $injectorStartedAt = Get-DreamSkinProcessStartedAt -ProcessId $daemon.Id
-    if (-not $injectorStartedAt) { throw 'The injector process identity could not be recorded safely.' }
-    $state = [pscustomobject]@{
-      schemaVersion = 3
-      platform = 'windows'
-      port = $Port
-      injectorPid = $daemon.Id
-      injectorStartedAt = $injectorStartedAt
-      injectorPath = $Injector
-      nodePath = $node.Path
-      nodeVersion = $node.Version
-      codexExe = $codex.Executable
-      codexPackageRoot = $codex.PackageRoot
-      codexPackageFullName = $codex.PackageFullName
-      codexPackageFamilyName = $codex.PackageFamilyName
-      codexVersion = $codex.Version
-      browserId = $cdpIdentity.BrowserId
-      theme = $Theme
-      themeDir = $ThemeDir
-      profilePath = $ProfilePath
-      createdAt = (Get-Date).ToUniversalTime().ToString('o')
+      $injectorStartedAt = Get-DreamSkinProcessStartedAt -ProcessId $daemon.Id
+      if (-not $injectorStartedAt) { throw 'The injector process identity could not be recorded safely.' }
+      $state = [pscustomobject]@{
+        schemaVersion = 3
+        platform = 'windows'
+        port = $Port
+        injectorPid = $daemon.Id
+        injectorStartedAt = $injectorStartedAt
+        injectorPath = $Injector
+        nodePath = $node.Path
+        nodeVersion = $node.Version
+        codexExe = $codex.Executable
+        codexPackageRoot = $codex.PackageRoot
+        codexPackageFullName = $codex.PackageFullName
+        codexPackageFamilyName = $codex.PackageFamilyName
+        codexVersion = $codex.Version
+        browserId = $cdpIdentity.BrowserId
+        theme = $Theme
+        skinMode = $SkinMode
+        themeDir = $ThemeDir
+        profilePath = $ProfilePath
+        createdAt = (Get-Date).ToUniversalTime().ToString('o')
+      }
+      Write-DreamSkinState -Path $StatePath -State $state
+
+      $verifyTimeout = if ($SkinMode -eq 'full' -and $Theme -ceq 'pink-custom') { 12000 } else { 30000 }
+      $verifyOutput = @(& $node.Path $Injector --verify --port $Port --browser-id $cdpIdentity.BrowserId `
+        --theme-dir $ThemeDir --skin-mode $SkinMode --timeout-ms $verifyTimeout 2>&1)
+      $verifyExitCode = $LASTEXITCODE
+      Write-DreamSkinUtf8FileAtomically -Path $VerifyPath -Content (($verifyOutput -join "`r`n") + "`r`n")
+      if ($verifyExitCode -eq 0) { break }
+      if ($verifyExitCode -ne 2 -or $SkinMode -ne 'full' -or $Theme -cne 'pink-custom' -or
+          -not (Test-DreamSkinLayoutFailure -Report ($verifyOutput -join "`n") -Port $Port)) {
+        throw "Dream Skin verification failed. See $VerifyPath"
+      }
+
+      # Replace only our watcher. The enhanced renderer removes the full layout
+      # and must pass its own wallpaper check against the same browser session.
+      Write-DreamSkinUtf8FileAtomically -Path (Join-Path $StateRoot 'verify-full.log') -Content ($verifyOutput -join "`r`n")
+      if (-not (Stop-DreamSkinRecordedInjector -State $state)) {
+        throw 'Cannot safely switch the Dream Skin injector.'
+      }
+      $daemon.Dispose()
+      $daemon = $null
+      $state = $null
+      $SkinMode = 'enhanced'
     }
-    Write-DreamSkinState -Path $StatePath -State $state
-
-    $verifyOutput = @(& $node.Path $Injector --verify --port $Port --browser-id $cdpIdentity.BrowserId `
-      --theme-dir $ThemeDir --timeout-ms 30000 2>&1)
-    $verifyExitCode = $LASTEXITCODE
-    Write-DreamSkinUtf8FileAtomically -Path $VerifyPath -Content (($verifyOutput -join "`r`n") + "`r`n")
-    if ($verifyExitCode -ne 0) { throw "Dream Skin verification failed. See $VerifyPath" }
+    if ($SkinMode -ne $requestedMode) { Write-Host 'DREAM_SKIN_FALLBACK=enhanced' }
   } catch {
     $startupError = $_
     $injectorStopped = $true

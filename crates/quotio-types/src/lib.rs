@@ -100,6 +100,17 @@ pub struct PlatformInfo {
     pub arch: String,
 }
 
+/// 仅在 dream_skin_enabled 时生效；旧版已启用的方案继续使用完整皮肤。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DreamSkinMode {
+    Enhanced,
+    // An unknown mode must not make the entire codex_profiles list unreadable.
+    #[default]
+    #[serde(other)]
+    Full,
+}
+
 /// 一套 Codex 一键启动方案。多套可共存,但同一时刻只能启动一套
 /// (启动改的是全局 `~/.codex`,后端只有一个会话)。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +125,7 @@ pub struct CodexLaunchProfile {
     /// Windows App 模式启动时是否同时启用 Codex Dream Skin。
     /// 旧方案缺少该字段时按关闭处理，仅由用户显式启用。
     pub dream_skin_enabled: bool,
+    pub dream_skin_mode: DreamSkinMode,
     /// Dream Skin 内置主题 id；旧方案默认使用 dream。
     pub dream_skin_theme_id: String,
     /// 绑定的 Codex 账号 key(`~/.cli-proxy-api` 文件名去 .json)。
@@ -136,6 +148,7 @@ impl Default for CodexLaunchProfile {
             name: String::new(),
             launch_mode: "app".to_string(),
             dream_skin_enabled: false,
+            dream_skin_mode: DreamSkinMode::Full,
             dream_skin_theme_id: "dream".to_string(),
             bound_account: String::new(),
             proxy_url: String::new(),
@@ -1953,6 +1966,26 @@ mod tests {
         assert!(!profile.dream_skin_enabled);
         assert!(!CodexLaunchProfile::default().dream_skin_enabled);
         assert_eq!(profile.dream_skin_theme_id, "dream");
+    }
+
+    #[test]
+    fn dream_skin_modes_preserve_existing_profiles_and_round_trip() {
+        let mut profile: CodexLaunchProfile = serde_json::from_value(json!({
+            "dream_skin_enabled": true,
+            "dream_skin_theme_id": "pink-custom"
+        }))
+        .unwrap();
+        assert!(profile.dream_skin_enabled);
+        assert_eq!(profile.dream_skin_mode, DreamSkinMode::Full);
+        profile.dream_skin_mode = DreamSkinMode::Enhanced;
+        let saved = serde_json::to_value(&profile).unwrap();
+        assert_eq!(saved["dream_skin_mode"], "enhanced");
+        assert_eq!(
+            serde_json::from_value::<CodexLaunchProfile>(saved).unwrap(),
+            profile
+        );
+        let future: DreamSkinMode = serde_json::from_value(json!("future")).unwrap();
+        assert_eq!(future, DreamSkinMode::Full);
     }
 
     #[test]

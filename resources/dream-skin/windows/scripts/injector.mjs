@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
-const SKIN_VERSION = "1.1.5";
+const SKIN_VERSION = "1.2.1";
 const PINK_CARD_FRAME_BOTTOM = 16;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const BROWSER_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
@@ -20,6 +20,7 @@ function parseArgs(argv) {
     reload: false,
     browserId: null,
     themeDir: null,
+    skinMode: "full",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -31,11 +32,15 @@ function parseArgs(argv) {
     else if (arg === "--timeout-ms") options.timeoutMs = Number(argv[++i]);
     else if (arg === "--browser-id") options.browserId = argv[++i];
     else if (arg === "--theme-dir") options.themeDir = path.resolve(argv[++i]);
+    else if (arg === "--skin-mode") options.skinMode = argv[++i];
     else if (arg === "--screenshot") options.screenshot = path.resolve(argv[++i]);
     else if (arg === "--reload") options.reload = true;
     else if (arg === "--self-test") options.mode = "self-test";
     else if (arg === "--check-payload") options.mode = "check-payload";
     else throw new Error(`Unknown argument: ${arg}`);
+  }
+  if (!["full", "enhanced"].includes(options.skinMode)) {
+    throw new Error(`Invalid skin mode: ${options.skinMode}`);
   }
   if (!Number.isInteger(options.port) || options.port < 1024 || options.port > 65535) {
     throw new Error(`Invalid port: ${options.port}`);
@@ -269,7 +274,7 @@ async function connectBrowserIdentityAnchor(port, expectedBrowserId) {
   return new BrowserIdentityAnchor(validatedDebuggerUrl(version, port)).open();
 }
 
-async function loadTheme(themeDir) {
+async function loadTheme(themeDir, skinMode) {
   const fallback = {
     schemaVersion: 1,
     id: "dream",
@@ -294,7 +299,7 @@ async function loadTheme(themeDir) {
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(raw.id)) {
     throw new Error(`Invalid Dream Skin theme id: ${raw.id}`);
   }
-  const themeCss = await fs.readFile(path.join(themeDir, "theme.css"), "utf8");
+  const themeCss = skinMode === "enhanced" ? "" : await fs.readFile(path.join(themeDir, "theme.css"), "utf8");
   let artPath = path.join(root, "assets", "dream-reference.png");
   if (raw.image) {
     if (path.basename(raw.image) !== raw.image) throw new Error("Theme image must stay inside its theme directory");
@@ -314,11 +319,12 @@ async function loadTheme(themeDir) {
   };
 }
 
-async function loadPayload(themeDir) {
-  const loaded = await loadTheme(themeDir);
+async function loadPayload(themeDir, skinMode) {
+  const loaded = await loadTheme(themeDir, skinMode);
+  const enhanced = skinMode === "enhanced";
   const [baseCss, template, art] = await Promise.all([
-    fs.readFile(path.join(root, "assets", "dream-skin.css"), "utf8"),
-    fs.readFile(path.join(root, "assets", "renderer-inject.js"), "utf8"),
+    enhanced ? "" : fs.readFile(path.join(root, "assets", "dream-skin.css"), "utf8"),
+    fs.readFile(path.join(root, "assets", enhanced ? "renderer-enhanced.js" : "renderer-inject.js"), "utf8"),
     fs.readFile(loaded.artPath),
   ]);
   if (art.length < 1 || art.length > 16 * 1024 * 1024) {
@@ -332,10 +338,18 @@ async function loadPayload(themeDir) {
     : extension === ".webp" ? "image/webp" : "image/png";
   const artDataUrl = `data:${mime};base64,${art.toString("base64")}`;
   const css = `${baseCss}\n${loaded.themeCss}`;
-  return template
-    .replace("__DREAM_CSS_JSON__", JSON.stringify(css))
-    .replace("__DREAM_ART_JSON__", JSON.stringify(artDataUrl))
-    .replace("__DREAM_THEME_JSON__", JSON.stringify(loaded.theme));
+  const values = {
+    CSS: css,
+    ART: artDataUrl,
+    THEME: enhanced ? {
+      id: loaded.theme.id,
+      art: loaded.theme.art,
+      // Palette-only presets share the bundled art; distinguish their decorative glow.
+      glow: loaded.theme.image ? undefined : loaded.theme.colors?.accent,
+    } : loaded.theme,
+    VERSION: SKIN_VERSION,
+  };
+  return template.replace(/__DREAM_(CSS|ART|THEME|VERSION)_JSON__/g, (_, key) => JSON.stringify(values[key]));
 }
 
 /// Codex 26.730.8199.0(2026-08-05 商店版更新)把外壳的语义类名换成了带 hash 的
@@ -441,7 +455,21 @@ async function verifyRemovedSession(session) {
   )()`);
 }
 
-async function verifySession(session) {
+async function verifySession(session, skinMode) {
+  if (skinMode === "enhanced") {
+    return session.evaluate(`(() => {
+      const state = window.__CODEX_DREAM_SKIN_STATE__;
+      const surface = ${SHELL_MAIN_PICK_JS};
+      const style = document.getElementById('codex-dream-skin-style');
+      const wallpaper = !!surface && !!state?.artUrl &&
+        getComputedStyle(surface).backgroundImage.includes(state.artUrl);
+      const pass = state?.mode === 'enhanced' && state.version === ${JSON.stringify(SKIN_VERSION)}
+        && style?.dataset.dreamMode === 'enhanced' && wallpaper
+        && !document.documentElement.classList.contains('codex-dream-skin')
+        && !document.getElementById('codex-dream-skin-chrome');
+      return { pass, mode: state?.mode, theme: state?.theme?.id, wallpaper };
+    })()`);
+  }
   return session.evaluate(`(() => {
     const box = (node) => {
       if (!node) return null;
@@ -449,15 +477,13 @@ async function verifySession(session) {
       return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
     };
     const home = document.querySelector('.dream-home');
-    const suggestions = home?.querySelector('.group\\\\/home-suggestions') ?? null;
+    const suggestions = home?.querySelector('.dream-home-suggestions') ?? null;
     const cardNodes = suggestions ? [...suggestions.querySelectorAll('button')] : [];
     const cards = cardNodes.map(box);
-    // hero 卡片 = 沿标题容器逐层下钻的第 3 层(与 dream-skin.css 的锚点保持一致)。
-    // 原来按 firstElementChild 固定下钻,Codex 26.730 在 home 首位插了个塌陷的横幅占位后就走岔了。
-    const heroHead = '[data-feature="game-source"]';
-    const down = (node) => node?.querySelector(':scope > div:has(' + heroHead + ')') ?? null;
-    const hero = box(down(down(down(home))));
-    const composerNode = document.querySelector(${JSON.stringify(COMPOSER_CHROME_SELECTOR)});
+    // Verify the nodes actually used by the renderer, not hidden native placeholders.
+    const hero = box(home?.querySelector('.dream-hero'));
+    const composerNode = home?.querySelector('.dream-home-composer')
+      ?? document.querySelector(${JSON.stringify(COMPOSER_CHROME_SELECTOR)});
     const composer = box(composerNode);
     const composerEditor = composerNode?.querySelector('.ProseMirror[contenteditable="true"]') ?? null;
     const composerFooter = composerEditor?.closest('.dream-home-composer > .contents > div')
@@ -591,8 +617,8 @@ async function verifySession(session) {
       : null;
     const polaroidPositionAligned = theme !== 'pink-custom' || !home ||
       (polaroidExpected
-        ? Number.isFinite(polaroidComposerGap) && polaroidComposerGap >= 8 &&
-          polaroidComposerGap <= 52 && near(polaroidBottomGap, 0, 16)
+        ? near(polaroidComposerGap, 40 * layoutScale, 6) &&
+          near(polaroidBottomGap, 0, 16 * layoutScale)
         : !polaroidVisible);
     const polaroidGeometry = !polaroidExpected ? !polaroidVisible :
       Boolean(polaroid) && polaroidVisible && Boolean(polaroidContent) &&
@@ -677,13 +703,16 @@ async function verifySession(session) {
   })()`);
 }
 
-async function waitForVerifiedSession(session, timeoutMs) {
+async function waitForVerifiedSession(session, timeoutMs, skinMode, expectedTheme) {
   const deadline = Date.now() + timeoutMs;
   let lastResult;
   let lastError;
   while (Date.now() < deadline) {
     try {
-      lastResult = await verifySession(session);
+      lastResult = await verifySession(session, skinMode);
+      if (expectedTheme && lastResult?.theme !== expectedTheme) {
+        lastResult = { ...lastResult, pass: false, expectedTheme };
+      }
       lastError = null;
       if (lastResult.pass) return lastResult;
     } catch (error) {
@@ -716,8 +745,10 @@ async function capture(session, outputPath) {
 }
 
 async function runOneShot(options) {
+  const payload = (options.mode === "once" || options.reload) ? await loadPayload(options.themeDir, options.skinMode) : null;
+  const expectedTheme = options.themeDir && options.mode === "verify"
+    ? (await loadTheme(options.themeDir, options.skinMode)).theme.id : null;
   const connected = await connectCodexTargets(options.port, options.timeoutMs);
-  const payload = (options.mode === "once" || options.reload) ? await loadPayload(options.themeDir) : null;
   const results = [];
   let screenshotCaptured = false;
   try {
@@ -736,8 +767,8 @@ async function runOneShot(options) {
         const verified = options.mode === "remove"
           ? await verifyRemovedSession(session)
           : (options.reload || options.mode === "once" || options.mode === "verify")
-            ? await waitForVerifiedSession(session, options.timeoutMs)
-            : await verifySession(session);
+            ? await waitForVerifiedSession(session, options.timeoutMs, options.skinMode, expectedTheme)
+            : await verifySession(session, options.skinMode);
         results.push({ targetId: target.id, markers: probe.markers, result: verified });
         if (options.screenshot && !screenshotCaptured) {
           await capture(session, options.screenshot);
@@ -779,7 +810,7 @@ async function runWatch(options) {
   process.on("SIGTERM", stop);
 
   try {
-    const payload = await loadPayload(options.themeDir);
+    const payload = await loadPayload(options.themeDir, options.skinMode);
     while (!stopping) {
       if (identityAnchor.closed) {
         console.error("[dream-skin] original CDP browser identity closed; watcher is stopping instead of reconnecting");
@@ -855,8 +886,9 @@ async function runWatch(options) {
   }
 }
 
-const options = parseArgs(process.argv.slice(2));
-if (options.mode === "self-test") {
+export { loadPayload, verifySession, removeFromSession, verifyRemovedSession };
+
+function runSelfTest(options) {
   const valid = validatedDebuggerUrl({ webSocketDebuggerUrl: `ws://127.0.0.1:${options.port}/devtools/page/test` }, options.port);
   const browserId = browserIdFromVersion({
     webSocketDebuggerUrl: `ws://127.0.0.1:${options.port}/devtools/browser/test-browser`,
@@ -901,12 +933,22 @@ if (options.mode === "self-test") {
     throw new Error("CDP URL and target validation self-test failed");
   }
   console.log(JSON.stringify({ pass: true, version: SKIN_VERSION, test: "loopback-cdp-validation" }));
-} else if (options.mode === "check-payload") {
-  const payload = await loadPayload(options.themeDir);
-  if (payload.includes("__DREAM_CSS_JSON__") || payload.includes("__DREAM_ART_JSON__") ||
-      payload.includes("__DREAM_THEME_JSON__")) {
+}
+
+async function checkPayload(options) {
+  const payload = await loadPayload(options.themeDir, options.skinMode);
+  if (/__DREAM_(CSS|ART|THEME|VERSION)_JSON__/.test(payload)) {
     throw new Error("Payload placeholders were not fully replaced");
   }
   console.log(JSON.stringify({ pass: true, version: SKIN_VERSION, payloadBytes: Buffer.byteLength(payload) }));
-} else if (options.mode === "watch") await runWatch(options);
-else await runOneShot(options);
+}
+
+// import.meta.main is available from Node 22.18. Older Node 22 releases
+// also run the launcher, so keep an entry-point check for them.
+if (import.meta.main ?? (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.mode === "self-test") runSelfTest(options);
+  else if (options.mode === "check-payload") await checkPayload(options);
+  else if (options.mode === "watch") await runWatch(options);
+  else await runOneShot(options);
+}

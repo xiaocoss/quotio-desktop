@@ -614,12 +614,40 @@ function Get-DreamSkinProcessStartedAt {
   }
 }
 
+function Test-DreamSkinLayoutFailure {
+  param([string]$Report, [int]$Port)
+  try { $check = $Report | ConvertFrom-Json -ErrorAction Stop } catch { return $false }
+  if ($check.mode -cne 'verify' -or $check.port -ne $Port -or -not $check.targets) { return $false }
+  $layoutFailed = $false
+  foreach ($target in $check.targets) {
+    $result = $target.result
+    if ($result.theme -cne 'pink-custom' -or -not $result.installed -or
+        -not $result.expectedVersion -or $result.version -cne $result.expectedVersion -or
+        -not $result.stylePresent -or -not $result.chromePresent -or
+        $result.chromePointerEvents -cne 'none' -or -not $result.surfacePresent -or -not $result.sidebar) {
+      return $false
+    }
+    if ($result.pass -eq $true) { continue }
+    if (-not $result.homePresent -or -not $result.composer -or
+        ($result.homeStructurePass -ne $false -and $result.pinkCompositionGeometry -ne $false)) {
+      return $false
+    }
+    $layoutFailed = $true
+  }
+  return $layoutFailed
+}
+
 function Stop-DreamSkinRecordedInjector {
   param([AllowNull()][object]$State)
   if ($null -eq $State -or -not $State.injectorPid) { return $true }
   $processId = [int]$State.injectorPid
+  # Keep a handle to this exact process through identity checks and exit.
+  $tracked = Get-Process -Id $processId -ErrorAction SilentlyContinue
+  if (-not $tracked -or $tracked.HasExited) { return $true }
+  [void]$tracked.Handle
   $process = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
-  if (-not $process) { return $true }
+  if ($tracked.HasExited) { return $true }
+  if (-not $process) { throw "Cannot inspect the recorded injector PID $processId." }
 
   $expectedInjector = if ($State.injectorPath) {
     "$($State.injectorPath)"
@@ -675,9 +703,11 @@ function Stop-DreamSkinRecordedInjector {
     return $false
   }
 
-  Stop-Process -Id $processId -Force -ErrorAction Stop
-  try { Wait-Process -Id $processId -Timeout 5 -ErrorAction Stop } catch {}
-  if (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
+  if ($tracked.HasExited) { return $true }
+  try { Stop-Process -InputObject $tracked -Force -ErrorAction Stop } catch {
+    if (-not $tracked.HasExited) { throw }
+  }
+  if (-not $tracked.WaitForExit(5000) -and -not $tracked.HasExited) {
     throw "The recorded Dream Skin injector did not stop: PID $processId"
   }
   return $true
