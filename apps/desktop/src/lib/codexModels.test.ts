@@ -3,19 +3,17 @@ import { profileModelOptions, proxyFailure } from "./codexModels";
 import { compatibleReasoning } from "./codexReasoning";
 
 describe("Codex profile model selection", () => {
-  it("keeps live models first, deduplicates and preserves custom IDs", () => {
-    const live = { status: "ready" as const, ids: ["vendor/next", "other", "other"] };
-    expect(profileModelOptions(live, ["gpt-next", "other"], " old ")).toEqual([
-      { id: "vendor/next", listed: true }, { id: "other", listed: true },
-      { id: "gpt-next", listed: false }, { id: "old", listed: false },
-    ]);
+  it("offers only proxy routes, including new models and exact prefixed IDs after refresh", () => {
+    expect(profileModelOptions({ status: "ready", ids: ["gpt-5.5"] })).toEqual(["gpt-5.5"]);
+    const ids = ["gpt-6.3-astra", "vendor/next", "other", "other"];
+    expect(profileModelOptions({ status: "ready", ids })).toEqual(ids.slice(0, 3));
   });
 
-  it("prefers the local catalog offline and never labels suggestions as live", () => {
-    expect(profileModelOptions(proxyFailure("unauthorized"), ["gpt-future"], ""))
-      .toEqual([{ id: "gpt-future", listed: false }]);
-    const empty = profileModelOptions({ status: "ready", ids: [] }, [], "");
-    expect(empty).toContainEqual({ id: "gpt-6.3-astra", listed: false });
+  it("does not invent models when offline, unauthorized, editing or empty", () => {
+    expect(profileModelOptions(proxyFailure("unauthorized"))).toEqual([]);
+    expect(profileModelOptions(proxyFailure("unavailable"))).toEqual([]);
+    expect(profileModelOptions({ status: "changed" })).toEqual([]);
+    expect(profileModelOptions({ status: "ready", ids: [] })).toEqual([]);
     expect(proxyFailure("private detail")).toEqual({ status: "unavailable" });
   });
 

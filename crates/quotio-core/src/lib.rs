@@ -1294,7 +1294,11 @@ impl AppCore {
             ));
         }
 
-        // 已经在跑：同一套幂等返回；不同套（或只有旧备份）先完整清理再起新的。
+        let check_model = |local: &str, endpoint: &str, key: &str| {
+            codex_launch::check_local_model(local, endpoint, key, &profile.model)
+                .map_err(ManagementCoreError::Unavailable)
+        };
+        // 已经在跑：同一套幂等返回；切换时先检查目标，避免选错模型中断现有会话。
         if self.codex_active() {
             if codex_runtime_satisfies_start(
                 self.codex_session.as_ref(),
@@ -1307,6 +1311,8 @@ impl AppCore {
                 self.ensure_proxy_running()?;
                 return Ok("该方案已在运行".to_string());
             }
+            self.ensure_proxy_running()?;
+            check_model(&self.proxy.state.endpoint, &proxy_url, &api_key)?;
             self.codex_stop_unlocked()?;
         }
 
@@ -1352,6 +1358,9 @@ impl AppCore {
             }
 
             self.ensure_proxy_running()?;
+            // Binding a login-only account can change the available pool.
+            // Fail inside the rollback guard, before closing Codex or writing config.
+            check_model(&self.proxy.state.endpoint, &proxy_url, &api_key)?;
             // 只有 Codex 真在跑时才关它（避免运行中的实例覆盖我们写的 config、并让它重启读到新
             // 配置）并等它退干净；没在跑（典型：首次启动 / 切换时已先停掉旧的）就别白等这 500ms。
             if codex_launch::codex_app_process_running() {

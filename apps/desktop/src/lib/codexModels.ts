@@ -1,4 +1,4 @@
-// Only used when neither the proxy nor a local Codex catalog can supply IDs.
+// Legacy agent configuration only. Launch profiles use the live proxy list.
 export const CODEX_OFFLINE_MODELS = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"];
 
 export type ProxyModelState =
@@ -16,11 +16,8 @@ export function proxyFailure(error: unknown): ProxyModelState {
   }
 }
 
-export function profileModelOptions(proxy: ProxyModelState, catalog: string[], selected: string) {
-  const live = new Set(proxy.status === "ready" ? proxy.ids : []);
-  const suggestions = live.size || catalog.length ? catalog : CODEX_OFFLINE_MODELS;
-  // Preserve aliases, prefixed IDs and saved models even when their upstream disappears.
-  const ids = new Set([...live, ...suggestions, selected.trim()]);
-  ids.delete("");
-  return Array.from(ids, (id) => ({ id, listed: live.has(id) }));
+export function profileModelOptions(proxy: ProxyModelState) {
+  // Codex's catalog describes capabilities, not routes for this API key.
+  // Keep the saved/manual value in the form, not among selectable routes.
+  return proxy.status === "ready" ? [...new Set(proxy.ids)] : [];
 }

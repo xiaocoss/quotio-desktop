@@ -244,13 +244,13 @@ export function AgentsScreen({
     appState.proxy.endpoint, appState.proxy.status]);
 
   useEffect(() => {
-    if (!profileDraftOpen && expandedId !== "codex") return;
+    if (expandedId !== "codex") return;
     let stale = false;
     invoke<string[]>("list_codex_catalog_models")
       .then((ids) => { if (!stale) setCatalogModels(ids); })
       .catch(() => { if (!stale) setCatalogModels([]); });
     return () => { stale = true; };
-  }, [profileDraftOpen, expandedId, refreshVersion]);
+  }, [expandedId, refreshVersion]);
 
   // General agent configuration is separate; never show a scheme's private models there.
   useEffect(() => {
@@ -357,7 +357,7 @@ export function AgentsScreen({
 
   const reasoning = compatibleReasoning(modelLevels, profileDraft?.reasoning ?? "");
   const reasoningOptions = reasoning.options.map((effort) => ({ value: effort, label: reasoningLabel(effort) }));
-  const modelOptionsForProfile = profileModelOptions(profileProxy, catalogModels, draftModel);
+  const modelOptionsForProfile = profileModelOptions(profileProxy);
   const proxyStatus = profileProxy.status !== "ready" ? profileProxy.status
     : !profileProxy.ids.length ? "empty"
     : !draftModel ? "default"
@@ -947,15 +947,12 @@ export function AgentsScreen({
                     value={draftModel}
                     options={[
                       { value: "", label: t("agents.unspecified") },
-                      ...modelOptionsForProfile.map(({ id, listed }) => ({
-                        value: id, label: listed || profileProxy.status !== "ready"
-                          ? id : id + " · " + t("agents.models.notListed"),
-                      })),
+                      ...modelOptionsForProfile.map((id) => ({ value: id, label: id })),
                     ]}
                     onChange={(value) => setProfileDraft((draft) => draft ? { ...draft, model: value } : draft)}
                   />
                 )}
-                <span className="codex-reasoning-status" role="status">
+                <span className={`codex-reasoning-status${["empty", "unlisted", "unauthorized", "unavailable", "invalid_response", "invalid_url"].includes(proxyStatus) ? " err" : ""}`} role="status">
                   {t("agents.models." + proxyStatus)}
                 </span>
               </div>

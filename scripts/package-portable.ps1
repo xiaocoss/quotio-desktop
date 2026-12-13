@@ -1,6 +1,7 @@
 #Requires -Version 7
 param(
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [string]$ProxyArchive
 )
 
 <#
@@ -11,10 +12,13 @@ param(
 .PARAMETER SkipBuild
   仅组装已有的 target/release/quotio-desktop.exe。只应在刚执行完 Tauri
   生产构建后使用；普通 `cargo build --release` 会生成访问 localhost 的开发模式程序。
+.PARAMETER ProxyArchive
+  可选的离线 CPA Windows 压缩包。必须与安装包使用的固定版本及 SHA-256 一致。
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content (Join-Path $root 'apps/desktop/src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
+& (Join-Path $PSScriptRoot 'stage-proxy-core.ps1') -Platform windows -ArchivePath $ProxyArchive
 
 if (-not $SkipBuild) {
   Write-Host "正在执行 Tauri 生产构建（跳过安装包与签名）..."
@@ -58,16 +62,11 @@ foreach ($os in 'darwin', 'linux', 'windows') {
   }
 }
 
-# 4) 代理二进制（便携版离线可用）：取 %APPDATA% 里已下载的那份
-$proxyExe = Join-Path $env:APPDATA 'Quotio/proxy/CLIProxyAPI.exe'
+# 4) 使用与安装包相同、经散列校验的核心，不能打回用户正在运行的旧版。
+$proxyExe = Join-Path $root 'resources/proxy/windows/CLIProxyAPI.exe'
 $winDir = Join-Path $resDir 'proxy/windows'
 New-Item -ItemType Directory -Path $winDir -Force | Out-Null
-if (Test-Path $proxyExe) {
-  Copy-Item $proxyExe (Join-Path $winDir 'CLIProxyAPI.exe') -Force
-  Write-Host "已内置 CLIProxyAPI.exe（便携版可离线启动代理）"
-} else {
-  Write-Warning "未找到 $proxyExe —— 便携版未内置代理，首次运行会自动下载（需联网一次）"
-}
+Copy-Item -LiteralPath $proxyExe -Destination (Join-Path $winDir 'CLIProxyAPI.exe') -Force
 
 # 4b) kiro-rs sidecar（Kiro 代理池离线可用）：取 %APPDATA% 里那份
 $kiroExe = Join-Path $env:APPDATA 'Quotio/kiro-rs/kiro-rs.exe'

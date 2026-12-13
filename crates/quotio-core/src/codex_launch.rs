@@ -322,10 +322,18 @@ pub(crate) fn proxy_target(
 
 /// 只读模型列表，不转发重定向，不把含密钥或地址的原始错误传回界面。
 pub fn fetch_proxy_codex_models(endpoint: &str, api_key: &str) -> Result<Vec<String>, String> {
+    fetch_proxy_models(endpoint, api_key, std::time::Duration::from_secs(10))
+}
+
+fn fetch_proxy_models(
+    endpoint: &str,
+    api_key: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<String>, String> {
     let url = format!("{}/models", proxy_base(endpoint));
     let agent = ureq::builder()
         .redirects(0)
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout)
         .timeout_connect(std::time::Duration::from_secs(4))
         .timeout_read(std::time::Duration::from_secs(6))
         .build();
@@ -357,6 +365,54 @@ pub fn fetch_proxy_codex_models(endpoint: &str, api_key: &str) -> Result<Vec<Str
         return Err("invalid_response".into());
     }
     Ok(ids)
+}
+
+/// Only enforce the model list of our own loopback CPA. Custom gateways may
+/// accept manual aliases without exposing /models. Never probe those on launch.
+pub(crate) fn check_local_model(
+    local: &str,
+    endpoint: &str,
+    key: &str,
+    model: &str,
+) -> Result<(), String> {
+    use std::time::Duration;
+    let model = model.trim();
+    if model.is_empty() {
+        return Ok(());
+    }
+    let url = url::Url::parse(&proxy_base(endpoint)).map_err(|_| "请检查代理地址")?;
+    if url::Url::parse(&proxy_base(local)).as_ref() != Ok(&url)
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return Ok(());
+    }
+
+    // A newly started CPA can listen before its account registry is ready.
+    // Keep the bounded retry local and read-only; no /responses or fallback model.
+    let fetch = || fetch_proxy_models(endpoint, key, Duration::from_millis(750));
+    let mut result = fetch();
+    for _ in 0..2 {
+        match &result {
+            Ok(ids) if ids.iter().any(|id| id == model) => return Ok(()),
+            Err(e) if e == "unauthorized" => break,
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        result = fetch();
+    }
+    match result {
+        Ok(ids) if ids.iter().any(|id| id == model) => Ok(()),
+        Ok(ids) if ids.is_empty() => {
+            Err("本机 CPA 没有可用模型，请检查代理账号池和密钥后刷新模型列表。".into())
+        }
+        Ok(_) => Err(format!(
+            "本机 CPA 未列出模型「{model}」。请检查核心版本和账号池权限，在启动方案中刷新模型列表后重试。"
+        )),
+        Err(e) if e == "unauthorized" => {
+            Err("本机 CPA 拒绝访问模型列表，请检查启动方案的 API 密钥。".into())
+        }
+        Err(_) => Err("无法读取本机 CPA 模型列表，请检查代理是否正常运行后重试。".into()),
+    }
 }
 
 // ---------- 账号列表 + 绑定注入 ----------
@@ -1340,6 +1396,40 @@ mod tests {
         assert!(list().unwrap().is_empty());
         assert_eq!(list().unwrap_err(), "unauthorized");
         assert_eq!(list().unwrap_err(), "invalid_response");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn codex_launch_preflight_checks_current_model_without_sending_inference() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let local = format!("http://{}", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for (code, body) in [
+                (200, r#"{"data":[{"id":"gpt-5.5"}]}"#),
+                (200, r#"{"data":[{"id":"gpt-5.5"}]}"#),
+                (200, r#"{"data":[{"id":"vendor/gpt-6.3-astra"}]}"#),
+                (200, r#"{"data":[]}"#),
+                (200, r#"{"data":[{"id":"gpt-6.3-astra"}]}"#),
+                (401, "secret message"),
+            ] {
+                let req = server
+                    .recv_timeout(std::time::Duration::from_secs(4))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(req.method(), &tiny_http::Method::Get);
+                assert_eq!(req.url(), "/v1/models");
+                req.respond(tiny_http::Response::from_string(body).with_status_code(code))
+                    .unwrap();
+            }
+        });
+        let check = || check_local_model(&local, &format!("{local}/v1/"), "secret", "gpt-6.3-astra");
+        assert!(check_local_model(&local, &local, "secret", " ").is_ok());
+        assert!(check_local_model(&local, &format!("{local}/custom"), "secret", "custom").is_ok());
+        let missing = check().unwrap_err();
+        assert!(missing.contains("gpt-6.3-astra") && !missing.contains("secret"));
+        check().unwrap();
+        let denied = check().unwrap_err();
+        assert!(denied.contains("密钥") && !denied.contains("secret"));
         worker.join().unwrap();
     }
 
