@@ -3,10 +3,21 @@ use std::{fs, path::Path, time::UNIX_EPOCH};
 use quotio_types::{default_cli_agents, AgentStatus, CliAgentSummary};
 
 pub fn detect_agents() -> Vec<AgentStatus> {
-    default_cli_agents().into_iter().map(detect_agent).collect()
+    detect_agents_with_codex_path("")
+}
+
+pub(crate) fn detect_agents_with_codex_path(app_path: &str) -> Vec<AgentStatus> {
+    default_cli_agents()
+        .into_iter()
+        .map(|agent| detect_agent_with_codex_path(agent, app_path))
+        .collect()
 }
 
 pub fn detect_agent(agent: CliAgentSummary) -> AgentStatus {
+    detect_agent_with_codex_path(agent, "")
+}
+
+fn detect_agent_with_codex_path(agent: CliAgentSummary, app_path: &str) -> AgentStatus {
     let executable = quotio_platform::find_first_executable(&agent.binary_names, &[]);
     let mut installed = executable.is_some();
     let mut binary_path = executable
@@ -19,7 +30,12 @@ pub fn detect_agent(agent: CliAgentSummary) -> AgentStatus {
     // Codex 特例：只装了桌面应用（没有 codex CLI）也算"已安装"——
     // 配置写的是同一个 ~/.codex，一键启动拉起的就是桌面应用。
     if agent.id == "codex" && !installed {
-        if let Some(app) = crate::codex_launch::detect_codex_app_path_cached() {
+        let configured = Path::new(app_path.trim());
+        let app = configured
+            .is_file()
+            .then(|| configured.to_path_buf())
+            .or_else(crate::codex_launch::detect_codex_app_path_cached);
+        if let Some(app) = app {
             installed = true;
             binary_path = Some(app.display().to_string());
         }
@@ -119,6 +135,21 @@ fn modified_unix_seconds(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_codex_app_is_installed_even_without_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Codex.exe");
+        fs::write(&path, b"test").unwrap();
+        let mut codex = default_cli_agents()
+            .into_iter()
+            .find(|agent| agent.id == "codex")
+            .unwrap();
+        codex.binary_names.clear();
+        let status = detect_agent_with_codex_path(codex, path.to_str().unwrap());
+        assert!(status.installed);
+        assert_eq!(status.binary_path.as_deref(), path.to_str());
+    }
 
     #[test]
     fn detects_proxy_markers_in_config_text() {

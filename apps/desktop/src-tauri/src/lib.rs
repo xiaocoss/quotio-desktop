@@ -428,7 +428,10 @@ async fn stop_proxy(app: AppHandle, state: State<'_, DesktopState>) -> Result<Ap
     })
     .await
     .map_err(|error| format!("停止任务异常：{}", error))?;
-    let _ = app.emit("proxy-changed", ());
+    // 失败时刷新事件会清掉调用窗口刚收到的停止错误。
+    if outcome.is_ok() {
+        let _ = app.emit("proxy-changed", ());
+    }
     outcome
 }
 

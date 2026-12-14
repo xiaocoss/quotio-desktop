@@ -143,7 +143,7 @@ fn proxy_account_path_in(dir: &Path, key: &str) -> PathBuf {
 const MACOS_CODEX_APP_BUNDLE_NAMES: [&str; 2] = ["Codex.app", "ChatGPT.app"];
 
 /// 从给定根目录里找 Codex/ChatGPT 桌面应用。
-/// WindowsApps 风格根目录里找 `<pkg>/app/Codex.exe`（pkg 名含 "codex"），返回版本号最高的那个；
+/// WindowsApps 风格根目录里只找 OpenAI.Codex 桌面包，返回版本号最高的有效程序；
 /// macOS 应用目录里找 `Codex.app` 或新名称 `ChatGPT.app`。纯函数，便于测试。
 pub fn detect_codex_app_path_in(roots: &[PathBuf]) -> Option<PathBuf> {
     let mut best: Option<(Vec<u64>, PathBuf)> = None;
@@ -156,11 +156,11 @@ pub fn detect_codex_app_path_in(roots: &[PathBuf]) -> Option<PathBuf> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if !name.contains("codex") {
+            if !name.starts_with("openai.codex_") {
                 continue;
             }
             let candidate = entry.path().join("app").join("Codex.exe");
-            if !candidate.exists() {
+            if !candidate.is_file() {
                 continue;
             }
             let version = parse_version_from_dir_name(&name);
@@ -220,24 +220,28 @@ fn parse_version_from_dir_name(name: &str) -> Vec<u64> {
     Vec::new()
 }
 
-/// Windows：用 `Get-AppxPackage` 拿 Codex 安装目录
-/// （比直接扫 WindowsApps 更可靠，后者子目录常被 ACL 挡）。
+// *Codex* 也会命中 OpenAI.CodexPrimaryRuntime，且运行库可能排在首位或版本更高。
+// 路径和启动入口都必须只查询桌面包。
+#[cfg(target_os = "windows")]
+const CODEX_APPX_QUERY: &str = "Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Sort-Object -Property Version -Descending";
+
 #[cfg(target_os = "windows")]
 fn detect_codex_via_appx() -> Option<PathBuf> {
-    let output =
-        run_powershell("(Get-AppxPackage -Name *Codex* | Select-Object -First 1).InstallLocation")
-            .ok()?;
-    let location = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if location.is_empty() {
-        return None;
-    }
-    let exe = PathBuf::from(location).join("app").join("Codex.exe");
-    exe.exists().then_some(exe)
+    let output = run_powershell_expect_success(&format!(
+        "{CODEX_APPX_QUERY} | Select-Object -ExpandProperty InstallLocation"
+    ))
+    .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|location| !location.is_empty())
+        .map(|location| Path::new(location).join("app").join("Codex.exe"))
+        .find(|exe| exe.is_file())
 }
 
 /// 探测 Codex 桌面应用可执行文件。
 /// Windows：先 Appx 再扫盘；macOS：`/Applications/Codex.app` 或 `ChatGPT.app`；其它：None。
-pub fn detect_codex_app_path() -> Option<PathBuf> {
+fn probe_codex_app_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Some(path) = detect_codex_via_appx() {
@@ -269,12 +273,47 @@ pub fn detect_codex_app_path() -> Option<PathBuf> {
     None
 }
 
-/// 带缓存的探测：整个进程只真正跑一次（Appx/扫盘较慢），供 agent 检测等高频调用，
-/// 避免每次刷新都跑一遍 powershell。需要强制重探时用 [`detect_codex_app_path`]。
+/// 高频状态刷新复用仍有效的路径。商店更新移除旧文件后立即重查，失败只短暂缓存。
+#[derive(Default)]
+struct CodexAppCache {
+    path: Option<PathBuf>,
+    missed_at: Option<std::time::Instant>,
+}
+
+impl CodexAppCache {
+    fn resolve(&mut self, force: bool, probe: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        if !force {
+            if let Some(path) = self.path.as_ref().filter(|path| path.is_file()) {
+                return Some(path.clone());
+            }
+            if self.missed_at.is_some_and(|at| at.elapsed().as_secs() < 60) {
+                return None;
+            }
+        }
+        self.path = probe();
+        self.missed_at = self.path.is_none().then(std::time::Instant::now);
+        self.path.clone()
+    }
+}
+
+fn resolve_cached_app_path(force: bool) -> Option<PathBuf> {
+    static CACHE: std::sync::Mutex<CodexAppCache> = std::sync::Mutex::new(CodexAppCache {
+        path: None,
+        missed_at: None,
+    });
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resolve(force, probe_codex_app_path)
+}
+
+/// 手动探测和启动时绕过缓存，并更新后续状态刷新使用的路径。
+pub fn detect_codex_app_path() -> Option<PathBuf> {
+    resolve_cached_app_path(true)
+}
+
 pub fn detect_codex_app_path_cached() -> Option<PathBuf> {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    CACHE.get_or_init(detect_codex_app_path).clone()
+    resolve_cached_app_path(false)
 }
 
 // ---------- 从代理拉取真实模型 ----------
@@ -1154,7 +1193,7 @@ pub fn launch_codex_app(exe: &Path) -> Result<Option<u32>, String> {
 
 /// 路径是否在 WindowsApps（商店应用安装目录）下。
 #[cfg(target_os = "windows")]
-fn is_windowsapps_path(path: &Path) -> bool {
+pub(crate) fn is_windowsapps_path(path: &Path) -> bool {
     path.to_string_lossy()
         .to_lowercase()
         .contains("\\windowsapps\\")
@@ -1261,9 +1300,9 @@ fn detect_codex_store_app_id() -> Option<String> {
     {
         return Some(app_id);
     }
-    run_powershell(
-        "$pkg = Get-AppxPackage -Name *Codex* -ErrorAction SilentlyContinue | Sort-Object -Property Version -Descending | Select-Object -First 1; if ($pkg) { [string]($pkg.PackageFamilyName + '!App') }",
-    )
+    run_powershell(&format!(
+        "$pkg = {CODEX_APPX_QUERY} | Select-Object -First 1; if ($pkg) {{ [string]($pkg.PackageFamilyName + '!App') }}"
+    ))
     .ok()
     .and_then(stdout_first_line)
 }
@@ -1443,6 +1482,54 @@ mod tests {
         let found = detect_codex_app_path_in(&[tmp.clone()]);
         assert_eq!(found, Some(app.join("Codex.exe")));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_ignores_newer_codex_runtime_and_incomplete_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let desktop = root.path().join("OpenAI.Codex_26.1209.5187.0_x64__h/app");
+        let runtime = root
+            .path()
+            .join("OpenAI.CodexPrimaryRuntime.v26-1213-634-0_26.1213.634.0_x64__h/app");
+        for dir in [&desktop, &runtime] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("Codex.exe"), b"x").unwrap();
+        }
+        std::fs::create_dir_all(root.path().join("OpenAI.Codex_27.0_x64__h/app/Codex.exe"))
+            .unwrap();
+        assert_eq!(
+            detect_codex_app_path_in(&[root.path().to_owned()]),
+            Some(desktop.join("Codex.exe"))
+        );
+    }
+
+    #[test]
+    fn cached_app_path_recovers_after_store_update_and_manual_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old.exe");
+        let new = root.path().join("new.exe");
+        std::fs::write(&old, b"x").unwrap();
+        let mut cache = CodexAppCache::default();
+        assert_eq!(cache.resolve(false, || Some(old.clone())), Some(old.clone()));
+        assert_eq!(cache.resolve(false, || panic!()), Some(old.clone()));
+        std::fs::remove_file(old).unwrap();
+        assert_eq!(cache.resolve(false, || None), None);
+        assert_eq!(cache.resolve(false, || panic!()), None);
+        std::fs::write(&new, b"x").unwrap();
+        assert_eq!(cache.resolve(true, || Some(new.clone())), Some(new.clone()));
+        assert_eq!(cache.resolve(false, || panic!()), Some(new));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an installed Microsoft Store Codex desktop app"]
+    fn detects_registered_codex_desktop_package() {
+        let exe = detect_codex_via_appx().expect("registered Codex desktop executable");
+        let app_id = detect_codex_store_app_id().expect("Codex Store entry");
+        assert!(exe.to_string_lossy().to_lowercase().contains("openai.codex_"));
+        assert!(app_id.starts_with("OpenAI.Codex_"));
+        assert_eq!(detect_codex_app_path(), Some(exe.clone()));
+        println!("{} ({app_id})", exe.display());
     }
 
     #[test]

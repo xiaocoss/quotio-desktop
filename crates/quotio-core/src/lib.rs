@@ -49,13 +49,16 @@ pub enum ProxyCoreError {
         source: std::io::Error,
     },
     StartupFailed(String),
+    StopFailed(String),
 }
 
 impl std::fmt::Display for ProxyCoreError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { context, source } => write!(formatter, "{}: {}", context, source),
-            Self::StartupFailed(message) => write!(formatter, "{}", message),
+            Self::StartupFailed(message) | Self::StopFailed(message) => {
+                write!(formatter, "{}", message)
+            }
         }
     }
 }
@@ -445,6 +448,11 @@ impl Default for AppCore {
 
 impl AppCore {
     pub fn app_state(&mut self) -> AppState {
+        // 商店更新会移除旧版本目录。刷新时自动修复已保存的商店路径，保留自定义安装路径。
+        #[cfg(target_os = "windows")]
+        if codex_launch::is_windowsapps_path(Path::new(self.settings.codex_app_path.trim())) {
+            let _ = self.resolve_codex_app_path(codex_launch::detect_codex_app_path_cached);
+        }
         self.proxy.refresh(&self.settings);
         self.state_snapshot()
     }
@@ -1211,6 +1219,8 @@ impl AppCore {
     }
 
     pub fn detect_agents(&mut self) -> AppState {
+        // 用户主动重新检测时跳过上次未找到应用的短期缓存。
+        let _ = self.resolve_codex_app_path(codex_launch::detect_codex_app_path);
         self.app_state()
     }
 
@@ -1248,14 +1258,17 @@ impl AppCore {
     /// (`...\WindowsApps\OpenAI.Codex_<版本>_x64__<hash>\app\Codex.exe`),更新后旧目录直接被
     /// 删掉,设置里存的那条就永久失效了。之前这里只是静默回退到探测结果、不回写,于是「智能体」
     /// 页一直显示那条已经不存在的旧路径,用户点「探测」也看不出任何变化,只能以为是自己配错了。
-    fn resolve_codex_app_path(&mut self) -> Result<PathBuf, ManagementCoreError> {
+    fn resolve_codex_app_path(
+        &mut self,
+        detect: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<PathBuf, ManagementCoreError> {
         let configured = self.settings.codex_app_path.trim().to_string();
-        if !configured.is_empty() && Path::new(&configured).exists() {
+        if !configured.is_empty() && Path::new(&configured).is_file() {
             return Ok(PathBuf::from(configured));
         }
-        let detected = codex_launch::detect_codex_app_path().ok_or_else(|| {
+        let detected = detect().ok_or_else(|| {
             ManagementCoreError::Unavailable(
-                "未找到 Codex 应用，请在 Codex 卡片里手填应用路径".to_string(),
+                "未找到 Codex 桌面应用，请确认已安装并在启动方案中点击「探测」重试".to_string(),
             )
         })?;
         let detected_text = detected.to_string_lossy().to_string();
@@ -1299,18 +1312,32 @@ impl AppCore {
                 .map_err(ManagementCoreError::Unavailable)
         };
         // 已经在跑：同一套幂等返回；切换时先检查目标，避免选错模型中断现有会话。
-        if self.codex_active() {
-            if codex_runtime_satisfies_start(
+        let active = self.codex_active();
+        if active
+            && codex_runtime_satisfies_start(
                 self.codex_session.as_ref(),
                 self.codex_cleanup_pending,
                 self.codex_active_profile_id.as_deref(),
                 profile_id,
-            ) {
-                // A kept/recovered Codex session can outlive its local proxy. Repair only the
-                // proxy here: tearing the session down would rewrite its backup and markers.
-                self.ensure_proxy_running()?;
-                return Ok("该方案已在运行".to_string());
-            }
+            )
+        {
+            // A kept/recovered Codex session can outlive its local proxy. Repair only the
+            // proxy here: tearing the session down would rewrite its backup and markers.
+            self.ensure_proxy_running()?;
+            return Ok("该方案已在运行".to_string());
+        }
+        // 探测失败时保留当前 Codex 实例和配置。CLI 方案不依赖桌面应用。
+        let mode = if profile.launch_mode.trim().is_empty() {
+            "app".to_string()
+        } else {
+            profile.launch_mode.trim().to_string()
+        };
+        let app_exe = if mode == "cli" {
+            None
+        } else {
+            Some(self.resolve_codex_app_path(codex_launch::detect_codex_app_path)?)
+        };
+        if active {
             self.ensure_proxy_running()?;
             check_model(&self.proxy.state.endpoint, &proxy_url, &api_key)?;
             self.codex_stop_unlocked()?;
@@ -1339,12 +1366,6 @@ impl AppCore {
                 "该方案还没有绑定 Codex 账号，请先编辑方案选择账号".to_string(),
             ));
         }
-        let mode = if profile.launch_mode.trim().is_empty() {
-            "app".to_string()
-        } else {
-            profile.launch_mode.trim().to_string()
-        };
-
         // 从 mark 之后到会话建立之间任何一步 `?` 失败,都必须回滚 login-only 占用,
         // 否则绑定账号会卡在 disabled、被踢出代理池,而用户只看到「启动失败」。
         // 用闭包收口所有早退,在下方 Err 分支统一回滚(放回账号 + 还原可能写出的备份)。
@@ -1410,12 +1431,9 @@ impl AppCore {
             let use_dream_skin =
                 mode == "app" && profile.dream_skin_enabled && cfg!(target_os = "windows");
             let mut skin_fallback = false;
-            let pid = if mode == "cli" {
-                codex_launch::launch_codex_cli().map_err(ManagementCoreError::Unavailable)?
-            } else {
-                let exe = self.resolve_codex_app_path()?;
+            let pid = if let Some(exe) = app_exe.as_deref() {
                 if use_dream_skin {
-                    dream_skin::validate_codex_target(&exe)
+                    dream_skin::validate_codex_target(exe)
                         .map_err(ManagementCoreError::Unavailable)?;
                     let active_mode = dream_skin::start(
                         &profile.dream_skin_theme_id,
@@ -1434,9 +1452,10 @@ impl AppCore {
                     skin_fallback = active_mode != profile.dream_skin_mode;
                     None
                 } else {
-                    codex_launch::launch_codex_app(&exe)
-                        .map_err(ManagementCoreError::Unavailable)?
+                    codex_launch::launch_codex_app(exe).map_err(ManagementCoreError::Unavailable)?
                 }
+            } else {
+                codex_launch::launch_codex_cli().map_err(ManagementCoreError::Unavailable)?
             };
             if let Err(error) = codex_launch::mark_launch_session_running_unlocked(pid) {
                 if let Some(pid) = pid {
@@ -1727,7 +1746,7 @@ impl AppCore {
             auth_files,
             quotas: self.quotas.clone(),
             logs: self.usage_store.recent_events(500),
-            agents: agents::detect_agents(),
+            agents: agents::detect_agents_with_codex_path(&self.settings.codex_app_path),
             api_keys: api_key_entries(&get_api_keys()),
             api_key_bindings: get_api_key_bindings(),
             request_stats: request_stats_from_management(&self.management_snapshot),
@@ -3506,7 +3525,7 @@ struct ProxyLifecycle {
     crash_count: u32,
     bridge: Option<crate::bridge::ProxyBridge>,
     /// 端口监听者的短 TTL 缓存：refresh 被 UI 高频轮询，避免每次都跑 netstat/tasklist。
-    port_listener_cache: Option<(Instant, Option<(String, String)>)>,
+    port_listener_cache: Option<(u16, Instant, Option<(String, String)>)>,
     /// 当前状态是否是「端口被其它程序占用」：占用解除后用它把状态收回 Stopped。
     port_conflict: bool,
     /// Kiro routes through a kiro-rs sidecar (CLIProxyAPI can't speak
@@ -3557,13 +3576,13 @@ impl ProxyLifecycle {
     /// 带 10 秒 TTL 缓存的 [`port_listener`]。
     fn port_listener_cached(&mut self, port: u16) -> Option<(String, String)> {
         const TTL: Duration = Duration::from_secs(10);
-        if let Some((checked_at, listener)) = &self.port_listener_cache {
-            if checked_at.elapsed() < TTL {
+        if let Some((cached_port, checked_at, listener)) = &self.port_listener_cache {
+            if *cached_port == port && checked_at.elapsed() < TTL {
                 return listener.clone();
             }
         }
         let listener = port_listener(port);
-        self.port_listener_cache = Some((Instant::now(), listener.clone()));
+        self.port_listener_cache = Some((port, Instant::now(), listener.clone()));
         listener
     }
 
@@ -3647,8 +3666,7 @@ impl ProxyLifecycle {
                 .unwrap_or("CLIProxyAPI");
             if is_own_proxy_process_name(&holder, proxy_bin) {
                 // Orphaned proxy from a previous session — reclaim the port.
-                kill_process_on_port(settings.proxy_port, proxy_bin);
-                thread::sleep(Duration::from_millis(400));
+                stop_proxy_on_port(settings, proxy_bin)?;
             } else {
                 let message = format!(
                     "端口 {} 已被『{}』占用，无法启动代理。请在设置中改用其它端口，或关闭占用该端口的程序后重试。",
@@ -3791,10 +3809,18 @@ impl ProxyLifecycle {
     }
 
     fn stop(&mut self, settings: &AppSettings) -> Result<(), ProxyCoreError> {
-        self.refresh(settings);
         // 停止会改变端口状态，作废监听者缓存。
         self.port_listener_cache = None;
-        self.port_conflict = false;
+        self.refresh(settings);
+        self.port_listener_cache = None;
+
+        // 重开后没有 Child 句柄。确认接管的代理已停止，再拆除配套服务和更新界面。
+        if self.child.is_none() && matches!(self.state.status, ProxyStatusKind::Running) {
+            stop_proxy_on_port(settings, proxy_binary_candidates()[0])?;
+        }
+        if self.port_conflict {
+            return Err(ProxyCoreError::StopFailed(self.state.message.clone()));
+        }
 
         // Tear down the Kiro sidecar alongside the core.
         self.kiro_sidecar.stop();
@@ -3804,23 +3830,6 @@ impl ProxyLifecycle {
         }
 
         let Some(mut child) = self.child.take() else {
-            // We don't own a child process. If a proxy is nonetheless running
-            // (adopted/orphaned, status Running from the health probe), terminate
-            // it by binary name so Stop actually stops it instead of flipping
-            // back to Running on the next refresh probe.
-            if matches!(self.state.status, ProxyStatusKind::Running) {
-                // Only terminate the process holding OUR port — never `taskkill
-                // /IM` by image name, which would also kill any other CLIProxyAPI
-                // the user runs on a different port.
-                let proxy_bin = self
-                    .paths
-                    .managed_binary_path()
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "CLIProxyAPI".to_string());
-                kill_process_on_port(settings.proxy_port, &proxy_bin);
-            }
             self.state = state_for_paths(
                 settings,
                 &self.paths,
@@ -3848,6 +3857,8 @@ impl ProxyLifecycle {
 
         if let Err(error) = child.kill() {
             if error.kind() != std::io::ErrorKind::InvalidInput {
+                self.child = Some(child);
+                self.state.status = ProxyStatusKind::Running;
                 return Err(io_error("无法停止代理进程", error));
             }
         }
@@ -3874,17 +3885,9 @@ impl ProxyLifecycle {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        } else if let Err(err) = stop_proxy_on_port(settings, proxy_binary_candidates()[0]) {
+            eprintln!("[shutdown] {err}");
         }
-        // Also terminate an adopted/external proxy by its listening port, so
-        // closing the app doesn't leave the proxy API running in the background.
-        let proxy_bin = self
-            .paths
-            .managed_binary_path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| "CLIProxyAPI".to_string());
-        kill_process_on_port(settings.proxy_port, &proxy_bin);
     }
 
     fn refresh(&mut self, settings: &AppSettings) {
@@ -3937,9 +3940,13 @@ impl ProxyLifecycle {
                     health,
                     "检测到代理核心正在运行(非本会话启动)。",
                 );
-            } else if self.port_conflict {
-                // 占用方已不再响应：解除冲突态，回到「未启动」。
+            } else if self.port_conflict
+                || (matches!(self.state.status, ProxyStatusKind::Running)
+                    && !proxy_port_accepts_connections(settings))
+            {
+                // 接管的代理被外部停止后，不能一直沿用 Running。
                 self.port_conflict = false;
+                self.port_listener_cache = None;
                 self.state = state_for_paths(
                     settings,
                     &self.paths,
@@ -3948,7 +3955,7 @@ impl ProxyLifecycle {
                     None,
                     self.crash_count,
                     ProxyHealthState::unknown("代理核心未运行。"),
-                    "端口占用已解除，代理核心尚未启动。",
+                    "代理核心未运行。",
                 );
             } else {
                 self.sync_settings(settings);
@@ -4498,9 +4505,6 @@ fn health_connect_host(settings: &AppSettings) -> String {
     }
 }
 
-/// Best-effort terminate a proxy process by image/binary name. Used to stop a
-/// proxy this app session does not own (adopted from a previous session, an
-/// external launch, or orphaned by a restart) so the Stop button actually works.
 /// Best-effort process image name for a PID on Windows (e.g. "CLIProxyAPI.exe").
 #[cfg(windows)]
 fn process_name_for_pid(pid: &str) -> Option<String> {
@@ -4545,30 +4549,65 @@ fn process_name_for_pid(pid: &str) -> Option<String> {
     }
 }
 
-/// Best-effort (pid, image name) of whatever is LISTENING on `port`, so callers
-/// can tell our own orphaned proxy apart from a foreign process.
+/// 只匹配 TCP 本地监听列，避免把 2831 和 28317、远端端口或 TIME_WAIT 当成目标。
+#[cfg(windows)]
+fn netstat_listener_pid(text: &str, port: u16) -> Option<u32> {
+    let mut pids = text.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "TCP" {
+            return None;
+        }
+        let local = fields.next()?.rsplit_once(':')?.1.parse::<u16>().ok()?;
+        if local != port || fields.nth(1)? != "LISTENING" {
+            return None;
+        }
+        fields.next()?.parse::<u32>().ok().filter(|pid| *pid > 0)
+    });
+    let first = pids.next()?;
+    pids.all(|pid| pid == first).then_some(first)
+}
+
 #[cfg(windows)]
 fn port_listener(port: u16) -> Option<(String, String)> {
     use std::os::windows::process::CommandExt;
-    let needle = format!(":{}", port);
-    let output = std::process::Command::new("netstat")
-        .args(["-ano"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+    let output = Command::new("netstat")
+        .arg("-ano")
+        .creation_flags(0x0800_0000)
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let pid = text.lines().find_map(|line| {
-        if line.contains("LISTENING") && line.contains(&needle) {
-            line.split_whitespace()
-                .last()
-                .filter(|pid| pid.chars().all(|c| c.is_ascii_digit()) && *pid != "0")
-                .map(str::to_string)
-        } else {
-            None
-        }
-    })?;
+    let pid = netstat_listener_pid(&String::from_utf8_lossy(&output.stdout), port)?;
+    Some(windows_listener_info(pid))
+}
+
+#[cfg(windows)]
+fn windows_listener_info(pid: u32) -> (String, String) {
+    let pid = pid.to_string();
     let name = process_name_for_pid(&pid).unwrap_or_else(|| "未知程序".to_string());
-    Some((pid, name))
+    (pid, name)
+}
+
+/// 部分 Windows 环境下监听项的 State 是 0，netstat 不输出该行。
+/// 调用方已验证该端口接受连接。查 TCP 表的本地端口、远端端口 0，排除客户端连接。
+#[cfg(windows)]
+fn windows_tcp_listener(port: u16) -> Option<(String, String)> {
+    let script = format!(
+        r#"Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.RemotePort -eq 0 -and $_.OwningProcess -gt 0 }} |
+    Select-Object -ExpandProperty OwningProcess -Unique"#
+    );
+    // 首次加载 NetTCPIP 模块在系统繁忙时较慢；只在停止时查询，限制最长等待。
+    let output = quotio_platform::run_command_with_timeout(
+        Path::new("powershell.exe"),
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        Duration::from_secs(15),
+    )
+    .ok()?;
+    if output.timed_out || output.status_code != Some(0) {
+        return None;
+    }
+    // 多个不同 PID 时不能安全判定归属。
+    let pid = output.stdout.trim().parse::<u32>().ok()?;
+    (pid != 0).then(|| windows_listener_info(pid))
 }
 
 #[cfg(not(windows))]
@@ -4592,10 +4631,18 @@ fn port_listener(port: u16) -> Option<(String, String)> {
 /// 端口监听者的进程名是否是我们自己的代理（CLIProxyAPI）。
 /// 用于区分「自家孤儿代理」和「碰巧占了端口的别人程序」。
 fn is_own_proxy_process_name(holder: &str, proxy_bin: &str) -> bool {
+    let holder = Path::new(holder)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
     let holder = normalized_process_name(holder);
     let proxy_bin = normalized_process_name(proxy_bin);
     !holder.is_empty()
-        && ((!proxy_bin.is_empty() && holder == proxy_bin) || holder.contains("cliproxyapi"))
+        && (holder == proxy_bin
+            || matches!(
+                holder.as_str(),
+                "cliproxyapi" | "cliproxyapiexe" | "cliproxyapiplus" | "cliproxyapiplusexe"
+            ))
 }
 
 fn normalized_process_name(value: &str) -> String {
@@ -4606,70 +4653,57 @@ fn normalized_process_name(value: &str) -> String {
         .collect()
 }
 
-/// Terminate the proxy listening on `port` — ONLY when it is our own CLIProxyAPI
-/// binary, never a foreign process that merely shares the port.
-fn kill_process_on_port(port: u16, proxy_bin: &str) {
+fn proxy_port_accepts_connections(settings: &AppSettings) -> bool {
+    let host = health_connect_host(settings);
+    (host.as_str(), settings.proxy_port)
+        .to_socket_addrs()
+        .is_ok_and(|mut addrs| {
+            addrs.any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
+        })
+}
+
+/// 仅在需要停止接管的进程时查实时 PID；不使用状态栏缓存，也不按映像名批量停止。
+fn stop_proxy_on_port(settings: &AppSettings, proxy_bin: &str) -> Result<(), ProxyCoreError> {
+    let port = settings.proxy_port;
+    let listener = port_listener(port);
+    if listener.is_none() && !proxy_port_accepts_connections(settings) {
+        return Ok(());
+    }
     #[cfg(windows)]
-    {
+    let listener = listener.or_else(|| windows_tcp_listener(port));
+    let Some((pid, holder)) = listener else {
+        return Err(ProxyCoreError::StopFailed(format!(
+            "端口 {port} 仍在响应，无法确认监听进程，未停止代理。"
+        )));
+    };
+    if !is_own_proxy_process_name(&holder, proxy_bin) {
+        return Err(ProxyCoreError::StopFailed(format!(
+            "端口 {port} 的监听进程『{holder}』(PID {pid}) 未确认为代理，已取消停止。"
+        )));
+    }
+
+    #[cfg(windows)]
+    let result = {
         use std::os::windows::process::CommandExt;
-        let needle = format!(":{}", port);
-        let Ok(output) = std::process::Command::new("netstat")
-            .args(["-ano"])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: no console flash
+        Command::new("taskkill")
+            .args(["/F", "/PID", &pid, "/FI", &format!("IMAGENAME eq {holder}")])
+            .creation_flags(0x0800_0000)
             .output()
-        else {
-            return;
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut pids = std::collections::BTreeSet::new();
-        for line in text.lines() {
-            if line.contains("LISTENING") && line.contains(&needle) {
-                if let Some(pid) = line.split_whitespace().last() {
-                    if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) && pid != "0" {
-                        pids.insert(pid.to_string());
-                    }
-                }
-            }
-        }
-        for pid in pids {
-            // Never kill a foreign process that merely shares the port.
-            let is_ours = process_name_for_pid(&pid)
-                .map(|name| is_own_proxy_process_name(&name, proxy_bin))
-                .unwrap_or(false);
-            if !is_ours {
-                continue;
-            }
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/PID", &pid])
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .output();
-        }
-    }
+    };
     #[cfg(not(windows))]
-    {
-        let port_filter = format!("-iTCP:{}", port);
-        let Ok(output) = Command::new("lsof")
-            .args(["-nP", &port_filter, "-sTCP:LISTEN", "-t"])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() {
-            return;
+    let result = Command::new("kill").args(["-TERM", &pid]).output();
+
+    let output = result.map_err(|error| io_error("无法执行代理停止命令", error))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while proxy_port_accepts_connections(settings) {
+        if !output.status.success() || Instant::now() >= deadline {
+            return Err(ProxyCoreError::StopFailed(format!(
+                "代理停止失败，端口 {port} 仍在响应 (PID {pid})。请检查进程权限后重试。"
+            )));
         }
-        for pid in String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .filter(|pid| pid.chars().all(|c| c.is_ascii_digit()) && *pid != "0")
-        {
-            let is_ours = process_name_for_pid(pid)
-                .map(|name| is_own_proxy_process_name(&name, proxy_bin))
-                .unwrap_or(false);
-            if !is_ours {
-                continue;
-            }
-            let _ = Command::new("kill").args(["-TERM", pid]).output();
-        }
+        thread::sleep(Duration::from_millis(80));
     }
+    Ok(())
 }
 
 /// Probe whether the Codex OAuth callback port (1455) can be bound on loopback.
@@ -5746,7 +5780,107 @@ mod tests {
         assert!(is_own_proxy_process_name("MyProxy.exe", "myproxy.exe"));
         // 别人的程序占了端口，不能当成已启动的代理。
         assert!(!is_own_proxy_process_name("node.exe", "CLIProxyAPI.exe"));
+        assert!(!is_own_proxy_process_name(
+            "OtherCLIProxyAPI.exe",
+            "CLIProxyAPI.exe"
+        ));
         assert!(!is_own_proxy_process_name("未知程序", "CLIProxyAPI.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_netstat_requires_an_unambiguous_local_listener() {
+        let rows = "TCP  127.0.0.1:28317  0.0.0.0:0        LISTENING   11\n\
+                    TCP  127.0.0.1:9001   127.0.0.1:2831   ESTABLISHED 22\n\
+                    TCP  127.0.0.1:2831   0.0.0.0:0        TIME_WAIT   0\n\
+                    TCP  [::]:28317       [::]:0           LISTENING   11";
+        assert_eq!(netstat_listener_pid(rows, 2831), None);
+        assert_eq!(netstat_listener_pid(rows, 28317), Some(11));
+        let ambiguous = format!("{rows}\nTCP [::1]:28317 [::]:0 LISTENING 12");
+        assert_eq!(netstat_listener_pid(&ambiguous, 28317), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_stop_refuses_foreign_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut settings = AppSettings::default();
+        settings.proxy_port = listener.local_addr().unwrap().port();
+        let result = stop_proxy_on_port(&settings, "CLIProxyAPI.exe");
+        assert!(matches!(result, Err(ProxyCoreError::StopFailed(_))));
+        assert!(proxy_port_accepts_connections(&settings));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_stop_finds_adopted_listener_via_windows_tcp_table() {
+        // 仅在独立的测试子进程中充当代理，使用系统分配的空闲端口。
+        const READY: &str = "QUOTIO_TEST_PROXY_READY";
+        if let Some(path) = std::env::var_os(READY) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fs::write(path, listener.local_addr().unwrap().port().to_string()).unwrap();
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    if stream.read(&mut [0; 512]).is_ok_and(|n| n > 0) {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            });
+            thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        struct TestChild(Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("CLIProxyAPI.exe");
+        let ready = dir.path().join("port");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "tests::proxy_stop_finds_adopted_listener_via_windows_tcp_table",
+            ])
+            .env(READY, &ready)
+            .spawn()
+            .unwrap();
+        let mut child = TestChild(child);
+        let mut settings = AppSettings::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        settings.proxy_port = loop {
+            if let Some(port) = fs::read_to_string(&ready).ok().and_then(|s| s.parse().ok()) {
+                break port;
+            }
+            assert!(Instant::now() < deadline, "test listener not ready");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let owner = windows_tcp_listener(settings.proxy_port).expect("Windows TCP owner");
+        assert_eq!(owner.0, child.0.id().to_string());
+        assert!(owner.1.eq_ignore_ascii_case("CLIProxyAPI.exe"));
+        let mut proxy = ProxyLifecycle {
+            child: None,
+            state: ProxyState::stopped(&settings),
+            paths: ProxyPaths::new(),
+            management_key: "test".into(),
+            local_api_key: String::new(),
+            crash_count: 0,
+            bridge: None,
+            port_listener_cache: None,
+            port_conflict: false,
+            kiro_sidecar: Default::default(),
+        };
+        proxy.refresh(&settings);
+        assert_eq!(proxy.state.status, ProxyStatusKind::Running);
+        proxy.stop(&settings).unwrap();
+        proxy.refresh(&settings);
+        assert_eq!(proxy.state.status, ProxyStatusKind::Stopped);
+        assert!(child.0.try_wait().unwrap().is_some());
+        assert!(!proxy_port_accepts_connections(&settings));
     }
 
     #[test]

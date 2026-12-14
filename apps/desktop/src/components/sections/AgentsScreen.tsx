@@ -621,7 +621,11 @@ export function AgentsScreen({
                 {t("agents.launch.detect", "探测")}
               </button>
             </div>
-            <span className="scheme-note">{t("agents.launch.onlyOne", "同一时刻只能启动一套")}</span>
+            <span className="scheme-note">
+              {codexInstalled
+                ? t("agents.launch.onlyOne", "同一时刻只能启动一套")
+                : t("agents.launch.detectionMissing", "暂未检测到 Codex。仍可管理启动方案，点击「探测」可重新查找应用。")}
+            </span>
           </div>
           <div className="rose-scheme-toolbar" aria-hidden="true">
             <span>{t("agents.launch.backupProfile", "备份方案")}</span>
@@ -1313,7 +1317,8 @@ export function AgentsScreen({
         </section>
       ) : null}
 
-      {codexInstalled ? codexLaunchPanel() : null}
+      {/* 探测结果只影响安装状态，不能隐藏已保存的方案和重新探测入口。 */}
+      {codexLaunchPanel()}
 
       {notInstalledAgents.length > 0 ? (
         <section className="panel discovery-panel">
