@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback, memo, type ChangeEvent } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, memo } from "react";
 import type { AccountAuthHealth, AppState, AuthFile, OAuthStatusResponse, OAuthUrlResponse, ProviderSummary, SchedulerOrderItem } from "../../types";
 import { authFileKey, isAuthFailureMessage, maskEmail, matchAuthFile, servingFile } from "../../lib/format";
 import { ProviderLogo } from "../../lib/providerLogos";
@@ -525,18 +525,7 @@ export function ProvidersScreen({
     } catch { /* ignore */ }
   }
 
-  async function onImportFiles(event: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(event.target.files ?? []);
-    event.target.value = "";
-    if (files.length === 0) return;
-    for (const file of files) {
-      try {
-        const content = await file.text();
-        await invoke("import_auth_file", { filename: file.name, content });
-      } catch {
-        /* skip invalid files */
-      }
-    }
+  async function onFilesImported() {
     onRefreshManagement();
     if ("__TAURI_INTERNALS__" in window) {
       try {
@@ -623,7 +612,7 @@ export function ProvidersScreen({
           onStartOAuth={onStartOAuth}
           onPollOAuth={onPollOAuth}
           onRefreshQuotas={() => { onRefreshQuotas(); onRefreshManagement(); }}
-          onImportFile={onImportFiles}
+          onFilesImported={onFilesImported}
         />
       ) : null}
 

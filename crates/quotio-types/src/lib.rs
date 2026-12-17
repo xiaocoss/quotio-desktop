@@ -130,6 +130,8 @@ pub struct CodexLaunchProfile {
     pub dream_skin_theme_id: String,
     /// 绑定的 Codex 账号 key(`~/.cli-proxy-api` 文件名去 .json)。
     pub bound_account: String,
+    /// 保留 Codex 自己的登录状态。启用后忽略 bound_account，旧方案默认关闭。
+    pub keep_codex_login: bool,
     /// Codex 请求要走的代理地址(写入 config.toml 的 base_url);留空 = 用本机代理端点。
     /// 配不同地址 / 密钥,即可让不同方案走不同账号池。
     pub proxy_url: String,
@@ -151,6 +153,7 @@ impl Default for CodexLaunchProfile {
             dream_skin_mode: DreamSkinMode::Full,
             dream_skin_theme_id: "dream".to_string(),
             bound_account: String::new(),
+            keep_codex_login: false,
             proxy_url: String::new(),
             model: String::new(),
             reasoning: "high".to_string(),
@@ -1964,8 +1967,23 @@ mod tests {
         .expect("legacy launch profile should decode");
 
         assert!(!profile.dream_skin_enabled);
+        assert!(!profile.keep_codex_login);
         assert!(!CodexLaunchProfile::default().dream_skin_enabled);
         assert_eq!(profile.dream_skin_theme_id, "dream");
+    }
+
+    #[test]
+    fn codex_profile_can_keep_login_without_a_bound_account() {
+        let profile = CodexLaunchProfile {
+            keep_codex_login: true,
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&profile).unwrap();
+        assert_eq!(saved["keep_codex_login"], true);
+        assert_eq!(
+            serde_json::from_value::<CodexLaunchProfile>(saved).unwrap(),
+            profile
+        );
     }
 
     #[test]

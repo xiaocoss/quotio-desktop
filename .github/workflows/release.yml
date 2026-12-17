@@ -52,16 +52,24 @@ jobs:
         working-directory: apps/desktop
         run: npm install
 
+      - name: Test file selection and Codex login
+        working-directory: apps/desktop
+        run: npm run test -- src/lib/authFileImport.test.ts src/lib/codexLogin.test.ts
+
+      - name: Test account writes and Codex session recovery
+        run: >-
+          cargo test --locked -p quotio-core --lib --
+          auth_import auth_file_ident convert_sub2api convert_accounts_export
+          keep_login keep_codex_login launch_backup managed_disk_cleanup prepared_ recovered_
+          detects_chatgpt detects_codex --test-threads=1
+
       - name: Stage pinned CLIProxyAPI core
         shell: pwsh
         run: |
           $platform = @{ Windows = 'windows'; macOS = 'darwin'; Linux = 'linux' }[$env:RUNNER_OS]
           ./scripts/stage-proxy-core.ps1 -Platform $platform
 
-      # kiro-rs sidecar + 按 key 路由插件:三端各自从仓库 deps 预发布拉取对应平台的
-      # 二进制,打进安装包。这些二进制由 build-deps.yml 从 vendor/ 源码编出并上传到
-      # deps。下载失败(deps 还没生成对应平台资产)时仅告警、不让发版失败 —— 装出来的
-      # 包届时少这两个功能(优雅降级),其余照常。先跑一次 build-deps 工作流即可补齐。
+      # Windows 和 Linux 从 deps 预发布拉取，macOS 需同时包含两种架构。
       - name: Stage kiro-rs + key-router plugin — Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -77,17 +85,38 @@ jobs:
             Write-Warning "deps 资产下载失败($_);本次 Windows 包不内置 kiro/插件(优雅降级)。先跑 build-deps 工作流。"
           }
 
-      - name: Stage kiro-rs + key-router plugin — macOS/Linux
-        if: runner.os != 'Windows'
+      - name: Build and verify universal macOS helpers
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=target/macos-helpers
+          for crate in kiro-rs quotio-key-router; do
+            cargo build --locked --release --no-default-features --manifest-path "vendor/$crate/Cargo.toml" \
+              --target-dir "$out" --target aarch64-apple-darwin --target x86_64-apple-darwin
+          done
+          mkdir -p resources/kiro/darwin resources/proxy/darwin/plugins
+          arm="$out/aarch64-apple-darwin/release"
+          intel="$out/x86_64-apple-darwin/release"
+          kiro=resources/kiro/darwin/kiro-rs
+          router=resources/proxy/darwin/plugins/quotio-key-router.dylib
+          lipo -create "$arm/kiro-rs" "$intel/kiro-rs" -output "$kiro"
+          lipo -create "$arm/libquotio_key_router.dylib" "$intel/libquotio_key_router.dylib" -output "$router"
+          chmod +x "$kiro"
+          for binary in resources/proxy/darwin/CLIProxyAPI "$kiro" "$router"; do
+            lipo "$binary" -verify_arch arm64 x86_64
+            codesign --force --sign - "$binary"
+            codesign --verify --all-architectures "$binary"
+            file "$binary"
+          done
+
+      - name: Stage kiro-rs + key-router plugin — Linux
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -uo pipefail
           base="https://github.com/${{ github.repository }}/releases/download/deps"
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            plat=darwin; kasset=kiro-rs-darwin; passet=quotio-key-router-darwin.dylib; pext=dylib
-          else
-            plat=linux;  kasset=kiro-rs-linux;  passet=quotio-key-router-linux.so;     pext=so
-          fi
+          plat=linux; kasset=kiro-rs-linux; passet=quotio-key-router-linux.so; pext=so
           mkdir -p "resources/kiro/$plat" "resources/proxy/$plat/plugins"
           if curl -fsSL "$base/$kasset" -o "resources/kiro/$plat/kiro-rs"; then
             chmod +x "resources/kiro/$plat/kiro-rs"

@@ -23,6 +23,7 @@ import type {
   UsageModelBreakdownRow,
   UsageTimeSeriesPoint,
 } from "../types";
+import type { ActiveCodexLaunch } from "../lib/codexLogin";
 
 type ProviderFlags = {
   uses_browser_auth?: boolean;
@@ -462,6 +463,7 @@ const APP_STATE_COMMANDS = new Set<string>([
 ]);
 
 let mockState: AppState = mockAppState;
+let activeCodexLaunch: ActiveCodexLaunch | null = null;
 
 type MockCustomProvider = {
   id: string; name: string; base_url: string; api_key: string; kind: string;
@@ -745,14 +747,22 @@ export async function mockInvoke<T>(command: string, args?: Record<string, unkno
         name: "自定义主题",
         built_in: false,
       } as unknown as T;
-    case "codex_start":
+    case "codex_start": {
+      const profile = mockState.settings.codex_profiles.find((item) => item.id === args?.profileId);
+      if (!profile) throw new Error("找不到该启动方案");
+      activeCodexLaunch = {
+        id: profile.id,
+        keeps_login: args?.keepLoginOnce === true || !!profile.keep_codex_login,
+      };
       return "已启动 Codex 应用（mock）" as unknown as T;
+    }
     case "codex_stop":
+      activeCodexLaunch = null;
       return "已停止 Codex 并还原配置（mock）" as unknown as T;
     case "codex_launch_active":
-      return false as unknown as T;
+      return (activeCodexLaunch !== null) as unknown as T;
     case "codex_active_profile":
-      return null as unknown as T;
+      return activeCodexLaunch as unknown as T;
     case "list_codex_catalog_models":
       return ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"] as unknown as T;
     case "fetch_codex_models":

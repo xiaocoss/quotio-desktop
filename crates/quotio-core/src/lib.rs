@@ -195,6 +195,22 @@ impl CodexMonitorProbe {
     }
 }
 
+fn codex_launch_account(
+    profile: &quotio_types::CodexLaunchProfile,
+    keep_login_once: bool,
+) -> Result<Option<&str>, ManagementCoreError> {
+    if keep_login_once || profile.keep_codex_login {
+        return Ok(None);
+    }
+    let key = profile.bound_account.trim();
+    if key.is_empty() {
+        return Err(ManagementCoreError::Unavailable(
+            "请先编辑方案，选择保留 Codex 当前登录或绑定一个账号".to_string(),
+        ));
+    }
+    Ok(Some(key))
+}
+
 fn recovered_codex_runtime(
     state: Option<codex_launch::CodexLaunchSessionState>,
 ) -> (
@@ -206,11 +222,7 @@ fn recovered_codex_runtime(
         Some(state) if state.phase == codex_launch::CodexLaunchPhase::Running => {
             // Persisted PIDs are never safe across process restart: the OS may have reused them.
             let session = codex_launch::CodexSession::recovered(&state.launch_mode);
-            (
-                Some(session),
-                Some(state.profile_id),
-                Some(state.account_key),
-            )
+            (Some(session), Some(state.profile_id), state.account_key)
         }
         None => (None, None, None),
         Some(_) => (None, None, None),
@@ -285,7 +297,7 @@ fn prepared_codex_runtime_after_cleanup(
 ) {
     debug_assert_eq!(state.phase, codex_launch::CodexLaunchPhase::Prepared);
     let mut profile_id = Some(state.profile_id);
-    let mut account_key = Some(state.account_key);
+    let mut account_key = state.account_key;
     let mut cleanup_pending = false;
     apply_codex_cleanup_outcome(
         cleanup,
@@ -372,9 +384,9 @@ fn initial_codex_runtime() -> (
             prepared_codex_runtime_after_cleanup(state, &cleanup)
         }
         Ok(codex_launch::LaunchBackupStatus::Managed(state)) => {
-            let cleanup_pending = match codex_launch::reconcile_login_only_markers_unlocked(Some(
-                state.account_key.as_str(),
-            )) {
+            let cleanup_pending = match codex_launch::reconcile_login_only_markers_unlocked(
+                state.account_key.as_deref(),
+            ) {
                 Ok(_) => false,
                 Err(error) => {
                     eprintln!("[startup] reconcile Codex login-only markers failed: {error}");
@@ -1109,13 +1121,13 @@ impl AppCore {
         // CLIProxyAPI auth object before writing (openai → codex).
         if let Some(items) = convert_sub2api_accounts(&parsed) {
             for item in &items {
-                self.write_single_auth_import(&dir, item, base);
+                Self::write_single_auth_import(&dir, item, base)?;
             }
         // accounts-export.json: { accounts: [{ token, refreshToken, email, accountId, … }] }
         // —— 扁平驼峰、无 id_token,转换成 codex auth 后逐个落地。
         } else if let Some(items) = convert_accounts_export(&parsed) {
             for item in &items {
-                self.write_single_auth_import(&dir, item, base);
+                Self::write_single_auth_import(&dir, item, base)?;
             }
         // If the file is a JSON array (e.g. cpa-manager batch export), unpack
         // each element into its own auth file with a proper provider-email name.
@@ -1123,14 +1135,17 @@ impl AppCore {
             if arr.is_empty() {
                 return Err("导入文件为空数组".to_string());
             }
+            if !arr.iter().any(serde_json::Value::is_object) {
+                return Err("导入文件中没有账号对象".to_string());
+            }
             for item in arr {
                 if !item.is_object() {
                     continue;
                 }
-                self.write_single_auth_import(&dir, item, base);
+                Self::write_single_auth_import(&dir, item, base)?;
             }
         } else if parsed.is_object() {
-            self.write_single_auth_import(&dir, &parsed, base);
+            Self::write_single_auth_import(&dir, &parsed, base)?;
         } else {
             return Err("JSON 内容必须是对象或数组".to_string());
         }
@@ -1140,15 +1155,11 @@ impl AppCore {
     }
 
     fn write_single_auth_import(
-        &self,
         dir: &std::path::Path,
         item: &serde_json::Value,
         original_filename: &str,
-    ) {
-        let obj = match item.as_object() {
-            Some(o) => o,
-            None => return,
-        };
+    ) -> Result<(), String> {
+        let obj = item.as_object().ok_or("无效的账号对象")?;
 
         // Determine provider type from the object or filename.
         let provider = obj
@@ -1185,12 +1196,15 @@ impl AppCore {
 
         // 文件名 = <provider>-<唯一标识>.json。标识见 auth_file_ident:多份「没 email」的账号
         // 不再都落到 <provider>-unknown.json 互相覆盖(= 多选导入只进来一个的根因)。
+        if provider.contains(['/', '\\', ':']) {
+            return Err("账号提供方名称无效".to_string());
+        }
         let target_name = format!("{}-{}.json", provider, auth_file_ident(item));
         let target = dir.join(&target_name);
 
-        if let Ok(json) = serde_json::to_string_pretty(&output) {
-            let _ = std::fs::write(&target, json);
-        }
+        let json = serde_json::to_vec_pretty(&output).map_err(|_| "序列化账号失败")?;
+        quotio_platform::atomic_write(&target, &json, true)
+            .map_err(|error| format!("写入账号文件失败：{error}"))
     }
 
     /// De-duplicate codex auth files by account identity (keep bound / newest),
@@ -1246,10 +1260,19 @@ impl AppCore {
         agent_config::configure_agent(request)
     }
 
-    /// 一键启动 Codex：备份原始 auth.json/config.toml → 写代理配置 → 注入绑定账号 → 启动 App/CLI。
+    /// 一键启动 Codex：写入临时代理配置，按方案保留现有登录或注入绑定账号。
     /// 参数全部来自已保存的设置（codex_* 字段）。
     pub fn codex_start(&mut self, profile_id: &str) -> Result<String, ManagementCoreError> {
-        with_agent_config_io_lock(|| self.codex_start_unlocked(profile_id))
+        self.codex_start_with_login(profile_id, false)
+    }
+
+    /// 单次试启动不修改已保存的方案。切换时先还原上一次启动前的登录。
+    pub fn codex_start_with_login(
+        &mut self,
+        profile_id: &str,
+        keep_login_once: bool,
+    ) -> Result<String, ManagementCoreError> {
+        with_agent_config_io_lock(|| self.codex_start_unlocked(profile_id, keep_login_once))
     }
 
     /// 解析 Codex 桌面应用路径:优先用设置里手填 / 上次探测到的那条,失效了再重新探测。
@@ -1283,7 +1306,11 @@ impl AppCore {
         Ok(detected)
     }
 
-    fn codex_start_unlocked(&mut self, profile_id: &str) -> Result<String, ManagementCoreError> {
+    fn codex_start_unlocked(
+        &mut self,
+        profile_id: &str,
+        keep_login_once: bool,
+    ) -> Result<String, ManagementCoreError> {
         let profile_id = profile_id.trim();
 
         // 先确认目标方案仍存在；无效/过期 id 不能打断当前正在运行的有效会话。
@@ -1307,6 +1334,7 @@ impl AppCore {
             ));
         }
 
+        let account_key = codex_launch_account(&profile, keep_login_once)?;
         let check_model = |local: &str, endpoint: &str, key: &str| {
             codex_launch::check_local_model(local, endpoint, key, &profile.model)
                 .map_err(ManagementCoreError::Unavailable)
@@ -1314,6 +1342,7 @@ impl AppCore {
         // 已经在跑：同一套幂等返回；切换时先检查目标，避免选错模型中断现有会话。
         let active = self.codex_active();
         if active
+            && self.codex_active_account_key.as_deref() == account_key
             && codex_runtime_satisfies_start(
                 self.codex_session.as_ref(),
                 self.codex_cleanup_pending,
@@ -1348,10 +1377,8 @@ impl AppCore {
         let released = match codex_launch::reconcile_login_only_markers_unlocked(None) {
             Ok(released) => released,
             Err(error) => {
-                let account_key = profile.bound_account.trim();
                 self.codex_active_profile_id = Some(profile_id.to_string());
-                self.codex_active_account_key =
-                    (!account_key.is_empty()).then(|| account_key.to_string());
+                self.codex_active_account_key = account_key.map(str::to_owned);
                 self.codex_cleanup_pending = true;
                 return Err(ManagementCoreError::Unavailable(error));
             }
@@ -1360,20 +1387,14 @@ impl AppCore {
             let _ = self.scheduler_reconcile();
         }
 
-        let account_key = profile.bound_account.trim().to_string();
-        if account_key.is_empty() {
-            return Err(ManagementCoreError::Unavailable(
-                "该方案还没有绑定 Codex 账号，请先编辑方案选择账号".to_string(),
-            ));
-        }
         // 从 mark 之后到会话建立之间任何一步 `?` 失败,都必须回滚 login-only 占用,
         // 否则绑定账号会卡在 disabled、被踢出代理池,而用户只看到「启动失败」。
         // 用闭包收口所有早退,在下方 Err 分支统一回滚(放回账号 + 还原可能写出的备份)。
         let launch_outcome = (|| -> Result<String, ManagementCoreError> {
             // 绑定的启动账号默认走 login-only：写 disabled 排除出代理池，避免它被轮换。
             // 开启「吸收」时跳过，让该账号继续参与代理轮换。
-            if !self.settings.absorb_bound_account {
-                codex_launch::mark_bound_account_login_only_unlocked(&account_key)
+            if let Some(key) = account_key.filter(|_| !self.settings.absorb_bound_account) {
+                codex_launch::mark_bound_account_login_only_unlocked(key)
                     .map_err(ManagementCoreError::Unavailable)?;
                 let _ = self.scheduler_reconcile();
             }
@@ -1391,11 +1412,11 @@ impl AppCore {
             dream_skin::cleanup_if_present().map_err(|error| {
                 ManagementCoreError::Unavailable(format!("清理旧 Dream Skin 会话失败：{error}"))
             })?;
-            // 此刻把 ~/.codex 原样写进固定备份文件（停止/关软件时从这个文件还原）。
+            // 仅备份本次接管的文件（停止或异常退出后从这个文件还原）。
             codex_launch::write_launch_backup_for_session_unlocked(
                 codex_launch::CodexLaunchSessionState {
                     profile_id: profile_id.to_string(),
-                    account_key: account_key.clone(),
+                    account_key: account_key.map(str::to_owned),
                     launch_mode: mode.clone(),
                     pid: None,
                     phase: codex_launch::CodexLaunchPhase::Prepared,
@@ -1419,10 +1440,12 @@ impl AppCore {
                 available_models: Vec::new(),
                 reasoning_effort: profile.reasoning.clone(),
             };
-            // 直接写代理配置（不刷文件备份）+ 注入选中账号当登录（写 auth.json）。
+            // 两种模式共用同一份代理配置。仅绑定账号模式接管 auth.json。
             agent_config::write_codex_proxy_config_no_backup_unlocked(&request)?;
-            codex_launch::inject_bound_account_unlocked(&account_key)
-                .map_err(ManagementCoreError::Unavailable)?;
+            if let Some(key) = account_key {
+                codex_launch::inject_bound_account_unlocked(key)
+                    .map_err(ManagementCoreError::Unavailable)?;
+            }
             // 刚把 config 切到代理(cliproxyapi)。Codex 只显示 provider 跟当前 config 一致
             // 的历史会话,所以把会话元数据一并对齐到 cliproxyapi,否则历史会话在代理会话里
             // 会消失。此刻 Codex 已关闭(上面 close_codex_app),改库安全。Best-effort。
@@ -1471,7 +1494,7 @@ impl AppCore {
             self.codex_session = Some(codex_launch::CodexSession::new(pid, &mode));
             self.codex_session_generation = self.codex_session_generation.wrapping_add(1);
             self.codex_active_profile_id = Some(profile_id.to_string());
-            self.codex_active_account_key = Some(account_key.clone());
+            self.codex_active_account_key = account_key.map(str::to_owned);
             self.codex_cleanup_pending = false;
             Ok(if mode == "cli" {
                 "已在终端启动 Codex（停止会还原配置）".to_string()
@@ -1494,7 +1517,7 @@ impl AppCore {
                     .map_err(ManagementCoreError::Unavailable);
                 self.codex_session = None;
                 self.codex_active_profile_id = Some(profile_id.to_string());
-                self.codex_active_account_key = Some(account_key.clone());
+                self.codex_active_account_key = account_key.map(str::to_owned);
                 let cleanup_completed = apply_codex_cleanup_outcome(
                     &cleanup,
                     &mut self.codex_active_profile_id,
@@ -1601,6 +1624,10 @@ impl AppCore {
     /// 当前在跑的启动方案 id（没有则 None，前端据此高亮「运行中」那套）。
     pub fn active_codex_profile_id(&self) -> Option<String> {
         self.codex_active_profile_id.clone()
+    }
+
+    pub fn codex_keeps_login(&self) -> bool {
+        self.codex_session.is_some() && self.codex_active_account_key.is_none()
     }
 
     /// 监控第一步（持锁，纯内存）：有可监控的会话时返回（会话代数, 探测目标）。
@@ -3474,6 +3501,7 @@ fn migrate_codex_profiles(settings: &mut AppSettings) {
             name: profile_name_from_account_key(&account),
             launch_mode,
             bound_account: account,
+            keep_codex_login: false,
             proxy_url: String::new(), // 旧配置没有自定义地址,启动时回退本机端点。
             model: settings.codex_model.trim().to_string(),
             reasoning,
@@ -4844,10 +4872,51 @@ mod tests {
     use quotio_types::{ConnectionMode, MigrationPhase};
 
     #[test]
+    fn codex_launch_requires_explicit_opt_in_to_keep_login() {
+        let mut profile = quotio_types::CodexLaunchProfile::default();
+        assert!(codex_launch_account(&profile, false).is_err());
+        profile.bound_account = " codex-a ".into();
+        assert_eq!(codex_launch_account(&profile, false).unwrap(), Some("codex-a"));
+        profile.keep_codex_login = true;
+        assert_eq!(codex_launch_account(&profile, false).unwrap(), None);
+        profile.bound_account.clear();
+        assert_eq!(codex_launch_account(&profile, false).unwrap(), None);
+    }
+
+    #[test]
+    fn codex_keep_login_once_does_not_change_saved_login_or_model() {
+        let profile = quotio_types::CodexLaunchProfile {
+            bound_account: "original".into(),
+            model: "gpt-6.3-astra".into(),
+            reasoning: "ultra".into(),
+            ..Default::default()
+        };
+        let saved = profile.clone();
+        assert_eq!(codex_launch_account(&profile, true).unwrap(), None);
+        assert_eq!(profile, saved);
+        assert_eq!(codex_launch_account(&profile, false).unwrap(), Some("original"));
+    }
+
+    #[test]
+    fn recovered_keep_login_session_has_no_bound_account() {
+        let state = codex_launch::CodexLaunchSessionState {
+            profile_id: "keep-login".into(),
+            account_key: None,
+            launch_mode: "app".into(),
+            pid: None,
+            phase: codex_launch::CodexLaunchPhase::Running,
+        };
+        let (session, profile_id, account_key) = recovered_codex_runtime(Some(state));
+        assert!(session.unwrap().recovered);
+        assert_eq!(profile_id.as_deref(), Some("keep-login"));
+        assert_eq!(account_key, None);
+    }
+
+    #[test]
     fn prepared_launch_state_does_not_restore_runtime_identity() {
         let state = codex_launch::CodexLaunchSessionState {
             profile_id: "profile-a".to_string(),
-            account_key: "codex-a".to_string(),
+            account_key: Some("codex-a".to_string()),
             launch_mode: "app".to_string(),
             pid: None,
             phase: codex_launch::CodexLaunchPhase::Prepared,
@@ -4864,7 +4933,7 @@ mod tests {
     fn prepared_cleanup_success_returns_fully_inactive_runtime() {
         let state = codex_launch::CodexLaunchSessionState {
             profile_id: "profile-prepared".to_string(),
-            account_key: "codex-prepared".to_string(),
+            account_key: Some("codex-prepared".to_string()),
             launch_mode: "app".to_string(),
             pid: Some(7331),
             phase: codex_launch::CodexLaunchPhase::Prepared,
@@ -4884,7 +4953,7 @@ mod tests {
     fn prepared_cleanup_failure_retains_identity_and_pending() {
         let state = codex_launch::CodexLaunchSessionState {
             profile_id: "profile-prepared".to_string(),
-            account_key: "codex-prepared".to_string(),
+            account_key: Some("codex-prepared".to_string()),
             launch_mode: "cli".to_string(),
             pid: Some(7331),
             phase: codex_launch::CodexLaunchPhase::Prepared,
@@ -4906,7 +4975,7 @@ mod tests {
     fn recovered_launch_state_restores_profile_account_mode_but_discards_pid() {
         let state = codex_launch::CodexLaunchSessionState {
             profile_id: "profile-b".to_string(),
-            account_key: "codex-b".to_string(),
+            account_key: Some("codex-b".to_string()),
             launch_mode: "cli".to_string(),
             pid: Some(7331),
             phase: codex_launch::CodexLaunchPhase::Running,
@@ -5117,6 +5186,27 @@ mod tests {
             };
             assert!(upstream_proxy_env(&settings).is_empty(), "{value:?}");
         }
+    }
+
+    #[test]
+    fn auth_import_reports_failed_writes_and_keeps_files_in_the_auth_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "quotio-auth-import-{}-{}",
+            std::process::id(),
+            now_unix_seconds()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let account = serde_json::json!({"type": "codex", "email": "test@example.com"});
+        let file = dir.join("codex-test@example.com.json");
+        AppCore::write_single_auth_import(&dir, &account, "input.json").unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual, account);
+        assert!(AppCore::write_single_auth_import(&file, &account, "input.json").is_err());
+        let invalid = serde_json::json!({"provider": "invalid/name"});
+        assert!(AppCore::write_single_auth_import(&dir, &invalid, "input.json").is_err());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

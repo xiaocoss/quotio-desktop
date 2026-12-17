@@ -107,6 +107,8 @@ export type CodexLaunchProfile = {
   dream_skin_mode?: "full" | "enhanced";
   // Missing legacy value falls back to the bundled dream theme.
   dream_skin_theme_id?: string;
+  // Omitted by older profiles, which always use a bound account.
+  keep_codex_login?: boolean;
   bound_account: string;
   proxy_url: string; // 代理地址（base_url）；留空 = 本机端点
   model: string;

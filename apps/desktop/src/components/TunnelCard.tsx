@@ -1,4 +1,5 @@
-import { useEffect, useState, type ChangeEvent } from "react";
+import { useEffect, useState } from "react";
+import { importAuthFiles } from "../lib/authFileImport";
 import { invoke } from "../lib/tauri";
 import { useT } from "../i18n";
 import { Switch } from "./Switch";
@@ -203,24 +204,19 @@ export function ImportAuthCard() {
 
   if (!isTauri) return null;
 
-  async function onFiles(event: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(event.target.files ?? []);
-    event.target.value = "";
-    if (files.length === 0) return;
+  async function onFiles() {
     setBusy(true);
     setResult(null);
-    let imported = 0;
-    for (const file of files) {
-      try {
-        const content = await file.text();
-        await invoke("import_auth_file", { filename: file.name, content });
-        imported += 1;
-      } catch {
-        /* skip invalid files */
-      }
+    try {
+      const result = await importAuthFiles();
+      if (!result) return;
+      setResult(t(result.failed ? "import.partial" : "import.done")
+        .replace("{n}", String(result.imported)).replace("{failed}", String(result.failed)));
+    } catch {
+      setResult(t("import.openFailed"));
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
-    setResult(t("import.done").replace("{n}", String(imported)));
   }
 
   return (
@@ -232,10 +228,9 @@ export function ImportAuthCard() {
             <strong>{t("import.label")}</strong>
             <small>{result ?? t("import.desc")}</small>
           </div>
-          <label className={busy ? "secondary-action import-auth-btn import-auth-btn--busy" : "secondary-action import-auth-btn"}>
+          <button type="button" disabled={busy} onClick={() => void onFiles()} className={busy ? "secondary-action import-auth-btn import-auth-btn--busy" : "secondary-action import-auth-btn"}>
             {busy ? t("import.importing") : t("import.button")}
-            <input type="file" accept=".json,application/json" multiple hidden disabled={busy} onChange={onFiles} />
-          </label>
+          </button>
         </div>
       </div>
     </div>

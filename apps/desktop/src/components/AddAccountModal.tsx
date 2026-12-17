@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, type ChangeEvent } from "react";
+import { useState, useEffect, useRef } from "react";
+import { importAuthFiles } from "../lib/authFileImport";
 import { Mfa2faQuickPanel } from "./Mfa2faQuickPanel";
 import type { NativeOAuthCompleteResponse, NativeOAuthStartResponse, OAuthStatusResponse, OAuthUrlResponse, ProviderSummary } from "../types";
 import { CheckIcon, CopyIcon, KeyIcon, PlusIcon, RefreshIcon } from "./icons";
@@ -61,7 +62,7 @@ type AddAccountModalProps = {
   onStartOAuth: (endpoint: string, projectId: string | null, isWebui?: boolean) => Promise<OAuthUrlResponse | null>;
   onPollOAuth: (token: string) => Promise<OAuthStatusResponse | null>;
   onRefreshQuotas: () => void;
-  onImportFile: (e: ChangeEvent<HTMLInputElement>) => void;
+  onFilesImported: () => void;
 };
 
 export function AddAccountModal({
@@ -72,7 +73,7 @@ export function AddAccountModal({
   onStartOAuth,
   onPollOAuth,
   onRefreshQuotas,
-  onImportFile,
+  onFilesImported,
 }: AddAccountModalProps) {
   const hasNativeOAuth = Boolean(provider.native_oauth);
   const hasProxyOAuth = Boolean(provider.oauth_endpoint);
@@ -115,8 +116,7 @@ export function AddAccountModal({
   const [labelCopied, setLabelCopied] = useState(false);
   const [revealLabel, setRevealLabel] = useState(false);
 
-  // File input ref
-  const fileRef = useRef<HTMLInputElement>(null);
+  const isDesktop = "__TAURI_INTERNALS__" in window;
 
   // Auto-prepare OAuth when tab opens
   useEffect(() => {
@@ -312,6 +312,28 @@ export function AddAccountModal({
       setOauthError("令牌交换失败，请重试。");
     }
     setCallbackBusy(false);
+  }
+
+  async function handleFileImport(browserFiles?: File[]) {
+    if (importing) return;
+    setImportStatus("idle");
+    setImportMessage("");
+    setImporting(true);
+    try {
+      const result = await importAuthFiles(browserFiles);
+      if (!result) return;
+      const { imported, failed, firstError } = result;
+      setImportStatus(failed ? "error" : "success");
+      setImportMessage(failed
+        ? `成功 ${imported} 个文件，失败 ${failed} 个。${firstError}`
+        : `已导入 ${imported} 个文件`);
+      if (imported) onFilesImported();
+    } catch {
+      setImportStatus("error");
+      setImportMessage("无法打开系统文件选择窗，请重试或切换到「Token / JSON」粘贴导入。");
+    } finally {
+      setImporting(false);
+    }
   }
 
   async function handleTokenImport() {
@@ -685,15 +707,30 @@ export function AddAccountModal({
           {tab === "import" && (
             <div className="aam-section">
               <p className="aam-desc">从本地 JSON 文件导入认证凭据。</p>
-              <input ref={fileRef} type="file" accept=".json,application/json" multiple hidden onChange={(e) => { onImportFile(e); setImportStatus("success"); setImportMessage("文件已导入"); }} />
-              <button className="aam-primary-btn" type="button" onClick={() => fileRef.current?.click()} disabled={importing}>
-                <FileIcon /> 选择 JSON 文件导入
-              </button>
+              {isDesktop ? (
+                <button className="aam-primary-btn" type="button" onClick={() => void handleFileImport()} disabled={importing}>
+                  {importing ? <SpinnerIcon /> : <FileIcon />}
+                  {importing ? "选择并导入中…" : "选择 JSON 文件导入"}
+                </button>
+              ) : (
+                <input
+                  type="file"
+                  aria-label="选择 JSON 文件导入"
+                  accept=".json,application/json"
+                  multiple
+                  disabled={importing}
+                  onChange={(event) => {
+                    const files = Array.from(event.currentTarget.files ?? []);
+                    event.currentTarget.value = "";
+                    void handleFileImport(files);
+                  }}
+                />
+              )}
             </div>
           )}
 
           {importStatus !== "idle" ? (
-            <div className={`aam-status aam-status--${importStatus}`}>
+            <div role="status" className={`aam-status aam-status--${importStatus}`}>
               {importStatus === "success" ? <CheckIcon /> : null}
               <span>{importMessage}</span>
             </div>

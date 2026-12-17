@@ -19,6 +19,7 @@ import type {
 } from "../../types";
 import { Select } from "../Select";
 import { profileAppearance, skinSettings, type CodexAppearance } from "../../lib/codexAppearance";
+import { effectiveLogin, loginSettings, profileLogin, type ActiveCodexLaunch, type LoginDraft } from "../../lib/codexLogin";
 import { useT } from "../../i18n";
 import { compatibleReasoning, normalizeCodexReasoningLevels } from "../../lib/codexReasoning";
 import { CODEX_OFFLINE_MODELS, profileModelOptions, proxyFailure, type ProxyModelState } from "../../lib/codexModels";
@@ -76,6 +77,7 @@ const REASONING_I18N: Record<string, string> = {
   xhigh: "logs.rsXHigh",
   max: "logs.rsMax",
   ultra: "logs.rsUltra",
+  persistent: "logs.rsPersistent",
 };
 
 const AGENT_ACCENTS: Record<string, string> = {
@@ -98,7 +100,7 @@ type ProfileDraft = {
   launch_mode: string;
   appearance: CodexAppearance;
   dream_skin_theme_id: string;
-  bound_account: string;
+  login: LoginDraft;
   proxy_url: string;
   model: string;
   reasoning: string;
@@ -193,14 +195,19 @@ export function AgentsScreen({
   const dreamSkinThemeLabel = (themeId?: string) =>
     dreamSkinThemes.find((theme) => theme.value === themeId)?.label ?? themeId ?? dreamSkinThemes[0].label;
   const [codexAccounts, setCodexAccounts] = useState<CodexAccountRef[]>([]);
-  const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const [activeLaunch, setActiveLaunch] = useState<ActiveCodexLaunch | null>(null);
+  const activeProfileId = activeLaunch?.id;
   const [proxyModels, setProxyModels] = useState<string[]>([]);
   const [launchBusy, setLaunchBusy] = useState(false); // 停止 / 全局忙
   const [startingId, setStartingId] = useState<string | null>(null); // 正在启动的方案行
   const [repairVisibilityBusy, setRepairVisibilityBusy] = useState(false);
   const [launchMsg, setLaunchMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [profileDraft, setProfileDraft] = useState<ProfileDraft | null>(null);
-  const [pendingStart, setPendingStart] = useState<{ profile: CodexLaunchProfile; warnings: string[] } | null>(null);
+  const [pendingStart, setPendingStart] = useState<{
+    profile: CodexLaunchProfile;
+    keepLoginOnce: boolean;
+    warnings: string[];
+  } | null>(null);
   const profileFormRef = useRef<HTMLDivElement>(null);
   const profileDraftOpen = profileDraft !== null;
   const profileDraftId = profileDraft?.id ?? null;
@@ -272,11 +279,15 @@ export function AgentsScreen({
     }
   }, [isWindows]);
 
+  const refreshActiveLaunch = useCallback(() => {
+    return invoke<ActiveCodexLaunch | null>("codex_active_profile")
+      .then(setActiveLaunch)
+      .catch((err) => console.warn("[AgentsScreen] codex_active_profile:", err));
+  }, []);
+
   useEffect(() => {
     invoke<CodexAccountRef[]>("list_codex_launch_accounts").then(setCodexAccounts).catch((err) => console.warn("[AgentsScreen] list_codex_launch_accounts:", err));
-    invoke<string | null>("codex_active_profile")
-      .then((id) => setActiveProfileId(id ?? null))
-      .catch((err) => console.warn("[AgentsScreen] codex_active_profile:", err));
+    void refreshActiveLaunch();
     void refreshDreamSkinThemes();
     // 后台监控发现用户自己退出了 Codex（没点「停止」）：状态回落，配置已自动还原。
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -284,7 +295,7 @@ export function AgentsScreen({
     void import("@tauri-apps/api/event")
       .then(({ listen }) =>
         listen("codex-launch-changed", () => {
-          setActiveProfileId(null);
+          setActiveLaunch(null);
           setLaunchMsg({
             ok: true,
             text: t("agents.launch.autoRestored", "检测到 Codex 已退出，已自动还原配置"),
@@ -384,7 +395,7 @@ export function AgentsScreen({
       launch_mode: "app",
       appearance: "native",
       dream_skin_theme_id: "dream",
-      bound_account: "",
+      login: { keep: true, account: "" },
       proxy_url: appState.proxy.endpoint || "",
       model: "",
       reasoning: "high",
@@ -404,7 +415,7 @@ export function AgentsScreen({
       launch_mode: profile.launch_mode || "app",
       appearance: profileAppearance(profile),
       dream_skin_theme_id: profile.dream_skin_theme_id || "dream",
-      bound_account: profile.bound_account,
+      login: profileLogin(profile),
       proxy_url: profile.proxy_url,
       model: profile.model,
       reasoning: profile.reasoning || "high",
@@ -469,8 +480,9 @@ export function AgentsScreen({
       setLaunchMsg({ ok: false, text: t("agents.launch.needName", "请填写方案名称") });
       return;
     }
-    if (!profileDraft.bound_account.trim()) {
-      setLaunchMsg({ ok: false, text: t("agents.launch.needAccount", "请选择要绑定的 Codex 账号") });
+    const login = loginSettings(profileDraft.login);
+    if (!login) {
+      setLaunchMsg({ ok: false, text: t("agents.launch.needAccount") });
       return;
     }
     const launchMode = profileDraft.launch_mode || "app";
@@ -480,7 +492,7 @@ export function AgentsScreen({
       launch_mode: launchMode,
       ...skinSettings(launchMode, profileDraft.appearance),
       dream_skin_theme_id: profileDraft.dream_skin_theme_id || "dream",
-      bound_account: profileDraft.bound_account,
+      ...login,
       proxy_url: profileDraft.proxy_url.trim(),
       model: draftModel,
       reasoning: reasoning.value,
@@ -509,9 +521,12 @@ export function AgentsScreen({
 
   // 启动入口：收集"需要先确认"的事项（要切换正在跑的方案 / 密钥没绑到 Codex），
   // 有任意一条就先弹确认；都没有就直接起。
-  function requestStartProfile(profile: CodexLaunchProfile) {
+  function requestStartProfile(profile: CodexLaunchProfile, keepLoginOnce = false) {
     setLaunchMsg(null);
     const warnings: string[] = [];
+    if (keepLoginOnce) {
+      warnings.push(t(activeProfileId ? "agents.launch.tryLoginSwitch" : "agents.launch.tryLoginConfirm"));
+    }
     if (activeProfileId && activeProfileId !== profile.id) {
       const current = codexProfiles.find((item) => item.id === activeProfileId);
       warnings.push(`会先停掉当前运行的「${current?.name ?? "方案"}」再启动这套。`);
@@ -519,22 +534,23 @@ export function AgentsScreen({
     const keyIssue = codexKeyIssue(profile);
     if (keyIssue) warnings.push(keyIssue);
     if (warnings.length > 0) {
-      setPendingStart({ profile, warnings });
+      setPendingStart({ profile, warnings, keepLoginOnce });
       return;
     }
-    void doStartProfile(profile);
+    void doStartProfile(profile, keepLoginOnce);
   }
 
-  async function doStartProfile(profile: CodexLaunchProfile) {
+  async function doStartProfile(profile: CodexLaunchProfile, keepLoginOnce: boolean) {
     setPendingStart(null);
     setLaunchBusy(true);
     setStartingId(profile.id);
     setLaunchMsg(null);
     try {
-      const message = await invoke<string>("codex_start", { profileId: profile.id });
-      setActiveProfileId(profile.id);
-      setLaunchMsg({ ok: true, text: message });
+      const message = await invoke<string>("codex_start", { profileId: profile.id, keepLoginOnce });
+      await refreshActiveLaunch();
+      setLaunchMsg({ ok: true, text: keepLoginOnce ? message + " · " + t("agents.launch.trialActive") : message });
     } catch (error) {
+      await refreshActiveLaunch();
       setLaunchMsg({ ok: false, text: String(error) });
     } finally {
       setStartingId(null);
@@ -547,7 +563,7 @@ export function AgentsScreen({
     setLaunchMsg(null);
     try {
       const message = await invoke<string>("codex_stop");
-      setActiveProfileId(null);
+      setActiveLaunch(null);
       setLaunchMsg({ ok: true, text: message });
     } catch (error) {
       setLaunchMsg({ ok: false, text: String(error) });
@@ -648,6 +664,7 @@ export function AgentsScreen({
           <div className="scheme-list">
             {codexProfiles.map((profile) => {
               const isRunning = running(profile.id);
+              const keepsLogin = effectiveLogin(profile, activeLaunch);
               const isStarting = startingId === profile.id;
               const appearance = profileAppearance(profile);
               const skinLabel = isWindows && appearance !== "native"
@@ -690,8 +707,10 @@ export function AgentsScreen({
                     </div>
                   </div>
                   <div className="scheme-field">
-                    <div className="field-label"><Icon name="user" />{t("agents.launch.account", "账号")}</div>
-                    <div className="field-value">{accountEmail(profile.bound_account)}</div>
+                    <div className="field-label"><Icon name="user" />{t(keepsLogin ? "agents.launch.account" : "agents.launch.bindAccount")}</div>
+                    <div className="field-value">
+                      {keepsLogin ? t("agents.launch.currentLogin") : accountEmail(profile.bound_account)}
+                    </div>
                   </div>
                   <div className="scheme-field">
                     <div className="field-label"><Icon name="cube" />{t("agents.codexModel", "模型")}</div>
@@ -757,6 +776,17 @@ export function AgentsScreen({
                     </div>
                   </div>
                   <div className="scheme-actions">
+                    {!keepsLogin && (
+                      <button
+                        className="btn small keep-login-once"
+                        type="button"
+                        disabled={launchBusy}
+                        onClick={() => requestStartProfile(profile, true)}
+                        title={t("agents.launch.tryLoginTitle")}
+                      >
+                        {t("agents.launch.tryLogin")}
+                      </button>
+                    )}
                     {isRunning ? (
                       <button
                         className="btn danger small"
@@ -805,7 +835,7 @@ export function AgentsScreen({
                         ))}
                       </div>
                       <div className="scheme-confirm-actions">
-                        <button className="btn primary small" type="button" onClick={() => void doStartProfile(profile)}>
+                        <button className="btn primary small" type="button" disabled={launchBusy} onClick={() => void doStartProfile(profile, pending.keepLoginOnce)}>
                           {t("agents.launch.startAnyway", "确认启动")}
                         </button>
                         <button className="btn small" type="button" onClick={() => setPendingStart(null)}>
@@ -843,9 +873,9 @@ export function AgentsScreen({
                 />
               </label>
               {isWindows && profileDraft.launch_mode === "app" ? (
-                <div className="dream-skin-option" role="group" aria-label={t("agents.launch.appearance")}>
+                <div className="scheme-mode-option" role="group" aria-label={t("agents.launch.appearance")}>
                   <strong>{t("agents.launch.appearance")}</strong>
-                  <div className="dream-skin-modes">
+                  <div className="scheme-modes">
                     {(["native", "enhanced", "full"] as const).map((appearance) => (
                       <button
                         key={appearance}
@@ -889,20 +919,36 @@ export function AgentsScreen({
                   </span>
                 </div>
               ) : null}
-              <label>
-                {t("agents.launch.account", "绑定账号")}
-                <Select
-                  value={profileDraft.bound_account}
-                  options={[
-                    { value: "", label: t("agents.launch.accountPick", "选择一个 Codex 账号") },
-                    ...codexAccounts.map((account) => ({
-                      value: account.key,
-                      label: account.disabled ? `${account.email}（已禁用）` : account.email,
-                    })),
-                  ]}
-                  onChange={(value) => setProfileDraft((draft) => (draft ? { ...draft, bound_account: value } : draft))}
-                />
-              </label>
+              <div className="scheme-mode-option" role="group" aria-label={t("agents.launch.account")}>
+                <strong>{t("agents.launch.account")}</strong>
+                <div className="scheme-modes scheme-login-modes">
+                  {[true, false].map((keep) => (
+                    <button
+                      key={String(keep)}
+                      type="button"
+                      aria-pressed={profileDraft.login.keep === keep}
+                      onClick={() => setProfileDraft((draft) => draft && { ...draft, login: { ...draft.login, keep } })}
+                    >
+                      {t(keep ? "agents.launch.keepLogin" : "agents.launch.bindAccount")}
+                    </button>
+                  ))}
+                </div>
+                {profileDraft.login.keep ? (
+                  <small>{t("agents.launch.keepLoginHint")}</small>
+                ) : (
+                  <Select
+                    value={profileDraft.login.account}
+                    options={[
+                      { value: "", label: t("agents.launch.accountPick") },
+                      ...codexAccounts.map((account) => ({
+                        value: account.key,
+                        label: account.disabled ? `${account.email}（已禁用）` : account.email,
+                      })),
+                    ]}
+                    onChange={(account) => setProfileDraft((draft) => draft && { ...draft, login: { keep: false, account } })}
+                  />
+                )}
+              </div>
               <label>
                 {t("agents.apiKey")}
                 <input
@@ -986,7 +1032,7 @@ export function AgentsScreen({
               </label>
             </div>
             <p className="codex-launch-hint">
-              {t("agents.launch.accountHint", "绑定账号仅用于让应用登录启动；实际调用走代理，该账号本身不耗额度。")}
+              {t("agents.launch.reasoningHint")}
             </p>
             <div className="inline-actions">
                 <button className="primary-action" type="button" disabled={modelLevelsLoading || dreamSkinImportBusy} onClick={submitProfileDraft}>

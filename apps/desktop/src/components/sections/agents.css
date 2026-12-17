@@ -573,6 +573,18 @@
   gap: 9px;
   padding-left: 16px;
 }
+.agents-redesign .scheme-actions:has(.keep-login-once) {
+  display: grid;
+  grid-template-columns: repeat(3, auto);
+}
+.agents-redesign .scheme-actions .keep-login-once {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  color: var(--primary-strong);
+}
+:root[data-theme="rose"] .agents-redesign .scheme-actions:has(.keep-login-once) {
+  display: flex;
+}
 /* 启动/切换确认(密钥未绑 Codex / 会先停当前方案) */
 .agents-redesign .scheme-confirm {
   grid-column: 1 / -1;
@@ -800,26 +812,26 @@
   font-size: 12px;
   font-weight: 780;
 }
-.agents-redesign .dream-skin-option,
+.agents-redesign .scheme-mode-option,
 .agents-redesign .dream-skin-theme-field {
   min-width: 0;
   display: grid;
   align-content: start;
   gap: 7px;
 }
-.agents-redesign .dream-skin-option strong,
+.agents-redesign .scheme-mode-option strong,
 .agents-redesign .dream-skin-theme-field strong {
   color: #475569;
   font-size: 12px;
   font-weight: 800;
 }
-.agents-redesign .dream-skin-option small {
+.agents-redesign .scheme-mode-option small {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
   font-weight: 620;
 }
-.agents-redesign .dream-skin-modes {
+.agents-redesign .scheme-modes {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 3px;
@@ -828,7 +840,10 @@
   border: 1px solid var(--border);
   border-radius: 10px;
 }
-.agents-redesign .dream-skin-modes button {
+.agents-redesign .scheme-login-modes {
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+}
+.agents-redesign .scheme-modes button {
   padding: 5px 2px;
   min-height: 30px;
   border-radius: 7px;
@@ -840,15 +855,15 @@
   font-weight: 680;
   cursor: pointer;
 }
-.agents-redesign .dream-skin-modes button:hover {
+.agents-redesign .scheme-modes button:hover {
   color: var(--text);
 }
-.agents-redesign .dream-skin-modes button[aria-pressed="true"] {
+.agents-redesign .scheme-modes button[aria-pressed="true"] {
   color: var(--primary-strong);
   background: color-mix(in srgb, var(--primary) 13%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 24%, transparent);
 }
-:root[data-theme="dark"] .agents-redesign .dream-skin-modes button[aria-pressed="true"] {
+:root[data-theme="dark"] .agents-redesign .scheme-modes button[aria-pressed="true"] {
   color: #a9caff;
 }
 .agents-redesign .dream-skin-theme-controls {
@@ -1205,7 +1220,7 @@
 :root[data-theme="dark"] .agents-redesign .field-value {
   color: #c3cbd8;
 }
-:root[data-theme="dark"] .agents-redesign .dream-skin-option strong,
+:root[data-theme="dark"] .agents-redesign .scheme-mode-option strong,
 :root[data-theme="dark"] .agents-redesign .dream-skin-theme-field strong {
   color: #d8dce5;
 }

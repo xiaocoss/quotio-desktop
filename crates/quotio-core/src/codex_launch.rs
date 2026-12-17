@@ -796,7 +796,8 @@ pub(crate) enum CodexLaunchPhase {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct CodexLaunchSessionState {
     pub profile_id: String,
-    pub account_key: String,
+    /// None 表示登录由 Codex 自行管理，启动和恢复都不操作 auth.json。
+    pub account_key: Option<String>,
     pub launch_mode: String,
     pub pid: Option<u32>,
     #[serde(default)]
@@ -812,7 +813,7 @@ pub(crate) enum LaunchBackupStatus {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct CodexLaunchBackup {
-    /// 启动前 `~/.codex/auth.json` 内容（None = 当时不存在）。
+    /// 只在接管登录时备份；此时 None 表示启动前文件不存在。
     auth_json: Option<String>,
     /// 启动前 `~/.codex/config.toml` 内容（None = 当时不存在）。
     config_toml: Option<String>,
@@ -947,6 +948,20 @@ pub(crate) fn write_launch_backup_for_session_unlocked(
     write_launch_backup_in(&codex_home(), Some(session))
 }
 
+// 旧备份没有 session，也需要恢复登录。恢复时只看启动时记录的模式，
+// 即使方案被编辑或删除，也不能覆盖 Codex 运行期间自行刷新的登录凭证。
+fn manages_auth(session: Option<&CodexLaunchSessionState>) -> bool {
+    session.is_none_or(|state| state.account_key.is_some())
+}
+
+fn read_launch_file(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法备份 {}: {e}", path.display())),
+    }
+}
+
 fn write_launch_backup_in(
     home: &Path,
     session: Option<CodexLaunchSessionState>,
@@ -956,10 +971,13 @@ fn write_launch_backup_in(
     if backup_path.exists() {
         return Err(format!("Codex 启动备份已存在: {}", backup_path.display()));
     }
-    let (auth_json, config_toml) = read_codex_state_in(home);
     let backup = CodexLaunchBackup {
-        auth_json,
-        config_toml,
+        auth_json: if manages_auth(session.as_ref()) {
+            read_launch_file(&home.join("auth.json"))?
+        } else {
+            None
+        },
+        config_toml: read_launch_file(&home.join("config.toml"))?,
         session,
     };
     let text = serde_json::to_string_pretty(&backup)
@@ -1020,7 +1038,7 @@ pub fn launch_backup_exists() -> bool {
     codex_launch_backup_path().exists()
 }
 
-/// 从固定备份文件恢复 auth.json + config.toml，恢复成功后删除备份文件。
+/// 仅恢复启动时由 Quotio 接管的文件，恢复成功后删除备份文件。
 pub fn restore_codex_state_from_launch_backup() -> Result<(), String> {
     crate::with_agent_config_io_lock(restore_codex_state_from_launch_backup_unlocked)
 }
@@ -1035,7 +1053,9 @@ fn restore_codex_state_from_launch_backup_in(home: &Path) -> Result<(), String> 
         .map_err(|e| format!("读取 Codex 启动备份失败 {}: {e}", backup_path.display()))?;
     let backup: CodexLaunchBackup =
         serde_json::from_str(&text).map_err(|e| format!("解析 Codex 启动备份失败: {e}"))?;
-    restore_one(&home.join("auth.json"), &backup.auth_json)?;
+    if manages_auth(backup.session.as_ref()) {
+        restore_one(&home.join("auth.json"), &backup.auth_json)?;
+    }
     restore_one(&home.join("config.toml"), &backup.config_toml)?;
     // Restoring config.toml flips Codex's model_provider back (cliproxyapi →
     // openai). Codex hides history whose provider != the current config's, so
@@ -1765,7 +1785,7 @@ mod tests {
         let home = temp_codex_home("ql_codex_launch_backup_session");
         let state = CodexLaunchSessionState {
             profile_id: "profile-b".to_string(),
-            account_key: "codex-b".to_string(),
+            account_key: Some("codex-b".to_string()),
             launch_mode: "app".to_string(),
             pid: None,
             phase: CodexLaunchPhase::Prepared,
@@ -1787,6 +1807,69 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn keep_codex_login_restores_only_config_after_rollback_or_stop() {
+        for running in [false, true] {
+            let home = temp_codex_home("ql_codex_keep_login");
+            let auth_dir = home.join("proxy-auth");
+            std::fs::create_dir_all(&auth_dir).unwrap();
+            let auth = home.join("auth.json");
+            let config = home.join("config.toml");
+            if running {
+                std::fs::write(&auth, "original-login").unwrap();
+            }
+            std::fs::write(&config, "model_provider = \"openai\"").unwrap();
+            let state = CodexLaunchSessionState {
+                profile_id: "keep-login".into(),
+                account_key: None,
+                launch_mode: "app".into(),
+                pid: None,
+                phase: CodexLaunchPhase::Prepared,
+            };
+            write_launch_backup_in(&home, Some(state)).unwrap();
+            std::fs::write(&config, "model_provider = \"cliproxyapi\"").unwrap();
+            if running {
+                mark_launch_session_running_in(&home, Some(1234)).unwrap();
+            }
+            let backup = read_json_for_test(&home.join(LAUNCH_BACKUP_FILE));
+            assert!(backup["auth_json"].is_null());
+            assert!(backup["session"]["account_key"].is_null());
+            // Codex 自行登录或刷新后，停止、启动失败回滚都必须保留新凭证。
+            std::fs::write(&auth, "latest-login").unwrap();
+            assert_eq!(
+                cleanup_managed_codex_disk_state_in(&home, &auth_dir).unwrap(),
+                0
+            );
+            assert_eq!(std::fs::read_to_string(auth).unwrap(), "latest-login");
+            assert_eq!(
+                std::fs::read_to_string(config).unwrap(),
+                "model_provider = \"openai\""
+            );
+            assert!(!home.join(LAUNCH_BACKUP_FILE).exists());
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn keep_codex_login_skips_unreadable_auth_but_requires_a_config_backup() {
+        let home = temp_codex_home("ql_codex_keep_unreadable");
+        std::fs::create_dir_all(home.join("auth.json")).unwrap();
+        let state = CodexLaunchSessionState {
+            profile_id: "keep-login".into(),
+            account_key: None,
+            launch_mode: "cli".into(),
+            pid: None,
+            phase: CodexLaunchPhase::Prepared,
+        };
+        write_launch_backup_in(&home, Some(state.clone())).unwrap();
+        restore_codex_state_from_launch_backup_in(&home).unwrap();
+        assert!(home.join("auth.json").is_dir());
+        std::fs::create_dir(home.join("config.toml")).unwrap();
+        assert!(write_launch_backup_in(&home, Some(state)).is_err());
+        assert!(!home.join(LAUNCH_BACKUP_FILE).exists());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1812,7 +1895,7 @@ mod tests {
             load_launch_backup_status_in(&home).unwrap(),
             LaunchBackupStatus::Managed(CodexLaunchSessionState {
                 profile_id: "profile-old".to_string(),
-                account_key: "codex-old".to_string(),
+                account_key: Some("codex-old".to_string()),
                 launch_mode: "app".to_string(),
                 pid: Some(8181),
                 phase: CodexLaunchPhase::Prepared,
@@ -1920,7 +2003,7 @@ mod tests {
             &home,
             Some(CodexLaunchSessionState {
                 profile_id: "profile-prepared".to_string(),
-                account_key: "codex-a".to_string(),
+                account_key: Some("codex-a".to_string()),
                 launch_mode: "app".to_string(),
                 pid: Some(7331),
                 phase: CodexLaunchPhase::Prepared,

@@ -199,15 +199,19 @@ async fn fetch_codex_reasoning_levels(model: String) -> Result<Vec<String>, Stri
     .map_err(|error| format!("读取 Codex 模型目录任务异常：{}", error))?
 }
 
-/// 一键启动指定方案的 Codex：确保代理 → 备份原始 → 写配置 → 注入账号 → 启动。
+/// 一键启动指定方案，可仅本次保留原登录。
 /// 全程都是阻塞活儿（关进程 / 写文件 / 修 sqlite / 拉起进程，商店版还要轮询 pid 数秒），
 /// 放到 blocking 线程跑，避免冻住 UI 主线程（否则窗口会「未响应」）。
 #[tauri::command]
-async fn codex_start(state: State<'_, DesktopState>, profile_id: String) -> Result<String, String> {
+async fn codex_start(
+    state: State<'_, DesktopState>,
+    profile_id: String,
+    keep_login_once: Option<bool>,
+) -> Result<String, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
         let mut core = core.lock().map_err(|_| "无法启动 Codex".to_string())?;
-        core.codex_start(&profile_id)
+        core.codex_start_with_login(&profile_id, keep_login_once.unwrap_or(false))
             .map_err(|error| error.to_string())
     })
     .await
@@ -233,11 +237,20 @@ fn codex_launch_active(state: State<'_, DesktopState>) -> Result<bool, String> {
     Ok(core.codex_active())
 }
 
-/// 当前在跑的启动方案 id（前端据此高亮「运行中」那套；无则 null）。
+#[derive(serde::Serialize)]
+struct ActiveCodexLaunch {
+    id: String,
+    keeps_login: bool,
+}
+
+/// 使用实际会话的登录模式，单次试启动可能与已保存方案不同。
 #[tauri::command]
-fn codex_active_profile(state: State<'_, DesktopState>) -> Result<Option<String>, String> {
+fn codex_active_profile(state: State<'_, DesktopState>) -> Result<Option<ActiveCodexLaunch>, String> {
     let core = lock_core(&state.core);
-    Ok(core.active_codex_profile_id())
+    Ok(core.active_codex_profile_id().map(|id| ActiveCodexLaunch {
+        id,
+        keeps_login: core.codex_keeps_login(),
+    }))
 }
 
 /// quotio-key-router 插件是否就位。没有它,「按 key 绑定服务商」就不会生成路由配置、绑定不生效
@@ -823,13 +836,17 @@ fn provider_short(id: &str) -> &str {
 }
 
 #[tauri::command]
-fn import_auth_file(
+async fn import_auth_file(
     filename: String,
     content: String,
     state: State<'_, DesktopState>,
 ) -> Result<AppState, String> {
-    let mut core = lock_core(&state.core);
-    core.import_auth_file(&filename, &content)
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        lock_core(&core).import_auth_file(&filename, &content)
+    })
+    .await
+    .map_err(|_| "导入账号任务异常".to_string())?
 }
 
 /// Export CPA account credential files as one zip. `names` (auth file names of a
