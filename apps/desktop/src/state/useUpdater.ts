@@ -1,73 +1,90 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Update } from "@tauri-apps/plugin-updater";
-import { checkForUpdate, installUpdate } from "../lib/updater";
+import {
+  checkForUpdate, closeUpdate, downloadUpdate, installUpdate,
+  type AvailableUpdate, type DownloadProgress,
+} from "../lib/updater";
 
 export type UpdaterStatus =
-  | "idle" // nothing to show
-  | "checking" // a check is in flight
-  | "available" // a newer version was found
-  | "downloading" // installing the update
-  | "uptodate" // manual check found nothing (show a brief confirmation)
-  | "error"; // manual check failed
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "uptodate"
+  | "error"
+  | "downloadError"
+  | "installError";
 
-// Drives the auto-update flow: one silent check on startup, plus a manual
-// "check for updates" path that surfaces "up to date" / errors. Lives in the
-// main window only (mounted from AppShell), so the menu-bar panel never checks.
+// Startup checks are silent. A manual check also reports failures and "up to date".
 export function useUpdater() {
   const [status, setStatus] = useState<UpdaterStatus>("idle");
-  const [version, setVersion] = useState<string | null>(null);
-  const [notes, setNotes] = useState<string | null>(null);
-  const [percent, setPercent] = useState(0);
+  const [update, setUpdate] = useState<AvailableUpdate | null>(null);
+  const [progress, setProgress] = useState<DownloadProgress>({ host: "", percent: 0 });
   const [error, setError] = useState<string | null>(null);
-  const updateRef = useRef<Update | null>(null);
+  const requestId = useRef(0);
+
+  useEffect(() => () => {
+    if (update) void closeUpdate(update);
+  }, [update]);
 
   const check = useCallback(async (manual = false) => {
+    const id = ++requestId.current;
     setStatus("checking");
+    setUpdate(null);
     setError(null);
     try {
-      const update = await checkForUpdate();
-      if (update) {
-        updateRef.current = update;
-        setVersion(update.version);
-        setNotes(update.body ?? null);
-        setStatus("available");
-      } else {
-        // Silent on the startup check; only a manual check confirms "up to date".
-        setStatus(manual ? "uptodate" : "idle");
+      const result = await checkForUpdate();
+      if (id !== requestId.current) {
+        if (result) void closeUpdate(result);
+        return;
       }
+      setUpdate(result);
+      setStatus(result ? "available" : manual ? "uptodate" : "idle");
     } catch (cause) {
-      // Auto-check failures stay quiet (offline / ghproxy down); manual surfaces.
+      if (id !== requestId.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
       setStatus(manual ? "error" : "idle");
     }
   }, []);
 
   const install = useCallback(async () => {
-    const update = updateRef.current;
     if (!update) return;
     setStatus("downloading");
-    setPercent(0);
+    setError(null);
+    let verified;
     try {
-      // On success this relaunches the app, so control usually never returns.
-      await installUpdate(update, (progress) => setPercent(progress.percent));
+      verified = await downloadUpdate(update, setProgress);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
-      setStatus("error");
+      setStatus("downloadError");
+      return;
     }
+    setStatus("installing");
+    try {
+      await installUpdate(verified);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setStatus("installError");
+    }
+  }, [update]);
+
+  const retry = useCallback(() => {
+    if (status === "downloadError") void install();
+    else void check(true);
+  }, [status, install, check]);
+
+  const dismiss = useCallback(() => {
+    setStatus("idle");
+    setUpdate(null);
   }, []);
 
-  // 失败后的重试入口:安装失败时 updateRef 仍在 → 重试安装;否则(检查失败)重新检查。
-  const retry = useCallback(() => {
-    if (updateRef.current) void install();
-    else void check(true);
-  }, [install, check]);
-
-  const dismiss = useCallback(() => setStatus("idle"), []);
-
-  // One silent check shortly after startup.
   useEffect(() => {
     void check(false);
+    return () => { requestId.current++; };
   }, [check]);
 
-  return { status, version, notes, percent, error, check, install, retry, dismiss };
+  return {
+    status, version: update?.version ?? null, notes: update?.body ?? null,
+    ...progress, error, check, install, retry, dismiss,
+  };
 }

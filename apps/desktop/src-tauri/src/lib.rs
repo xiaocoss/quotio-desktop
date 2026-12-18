@@ -23,6 +23,9 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 
+#[cfg(desktop)]
+mod updater;
+
 struct DesktopState {
     core: Arc<Mutex<AppCore>>,
     tunnel: Mutex<TunnelRuntime>,
@@ -1923,6 +1926,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(desktop)]
+            updater::check_app_update,
             get_app_state,
             get_platform_info,
             save_settings,

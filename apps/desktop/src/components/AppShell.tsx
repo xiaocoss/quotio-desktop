@@ -112,6 +112,19 @@ const NAV_ICON: Record<string, string> = {
   about: "nav-about",
 };
 
+async function openProjectLink(url: string) {
+  if ("__TAURI_INTERNALS__" in window) {
+    try {
+      const { openUrl } = await import("@tauri-apps/plugin-opener");
+      await openUrl(url);
+      return;
+    } catch {
+      // Fall back to the browser when the native opener is unavailable.
+    }
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 async function toggleMaximize() {
   if (!("__TAURI_INTERNALS__" in window)) return;
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -364,9 +377,11 @@ export function AppShell(props: AppShellProps) {
         version={updater.version}
         notes={updater.notes}
         percent={updater.percent}
+        host={updater.host}
         error={updater.error}
         onInstall={updater.install}
         onRetry={updater.retry}
+        onManualDownload={() => void openProjectLink("https://github.com/xiaocoss/quotio-desktop/releases/latest")}
         onDismiss={updater.dismiss}
       />
 
@@ -741,19 +756,6 @@ function AboutScreen({
     }
   }
 
-  async function openAboutLink(url: string) {
-    if ("__TAURI_INTERNALS__" in window) {
-      try {
-        const { openUrl } = await import("@tauri-apps/plugin-opener");
-        await openUrl(url);
-        return;
-      } catch {
-        // Fall through to the browser path when the native opener is unavailable.
-      }
-    }
-    window.open(url, "_blank", "noopener,noreferrer");
-  }
-
   return (
     <section className="dashboard-content dashboard-content--fixed about-redesign">
       <header className="page-topbar" data-tauri-drag-region>
@@ -773,15 +775,15 @@ function AboutScreen({
             <p className="about-tagline">{t("about.tagline", "多服务商 AI 代理与额度管理工具")}</p>
             {roseMode ? (
               <div className="about-actions">
-                <button type="button" onClick={() => void openAboutLink("https://github.com/xiaocoss/quotio-desktop")}>
+                <button type="button" onClick={() => void openProjectLink("https://github.com/xiaocoss/quotio-desktop")}>
                   {t("about.link.home", "项目主页")}
                   <AboutIcon id="external" />
                 </button>
-                <button type="button" onClick={() => void openAboutLink("https://github.com/xiaocoss/quotio-desktop#readme")}>
+                <button type="button" onClick={() => void openProjectLink("https://github.com/xiaocoss/quotio-desktop#readme")}>
                   <AboutIcon id="help" />
                   {t("about.link.help", "使用帮助")}
                 </button>
-                <button type="button" onClick={() => void openAboutLink("https://github.com/xiaocoss/quotio-desktop/blob/main/LICENSE")}>
+                <button type="button" onClick={() => void openProjectLink("https://github.com/xiaocoss/quotio-desktop/blob/main/LICENSE")}>
                   <AboutIcon id="code" />
                   {t("about.link.license", "开源许可")}
                 </button>

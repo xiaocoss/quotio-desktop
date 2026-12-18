@@ -3244,6 +3244,7 @@ h3 {
 .update-notes {
   max-height: 180px;
   overflow: auto;
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 .about-update {

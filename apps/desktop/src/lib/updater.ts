@@ -1,50 +1,70 @@
-// Thin wrappers around the Tauri v2 updater + process plugins, so the rest of
-// the app never imports the plugins directly and everything is guarded for the
-// browser (dev) where there is no Tauri runtime. Plugins are dynamically
-// imported so they stay out of the browser bundle path.
+import { invoke } from "@tauri-apps/api/core";
 import type { Update } from "@tauri-apps/plugin-updater";
 
-function isTauri(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+type UpdateMetadata = Omit<ConstructorParameters<typeof Update>[0], "rid">;
+type NativeUpdate = UpdateMetadata & { sources: { host: string; rid: number }[] };
+export type AvailableUpdate = Pick<UpdateMetadata, "version" | "body"> & {
+  sources: { host: string; handle: Update }[];
+};
+export type DownloadProgress = { host: string; percent: number };
+
+export async function checkForUpdate(): Promise<AvailableUpdate | null> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return null;
+  const { Update } = await import("@tauri-apps/plugin-updater");
+  const result = await invoke<NativeUpdate | null>("check_app_update");
+  if (!result) return null;
+  const { sources, ...metadata } = result;
+  return {
+    version: metadata.version,
+    body: metadata.body,
+    sources: sources.map(({ host, rid }) => ({ host, handle: new Update({ ...metadata, rid }) })),
+  };
 }
 
-export type DownloadProgress = { downloaded: number; total: number; percent: number };
-
-/// Ask the configured endpoints whether a newer signed release exists.
-/// Returns the Update handle (call `installUpdate`) or null when up to date.
-export async function checkForUpdate(): Promise<Update | null> {
-  if (!isTauri()) return null;
-  const { check } = await import("@tauri-apps/plugin-updater");
-  return await check();
+export function closeUpdate(update: AvailableUpdate) {
+  return Promise.allSettled(update.sources.map(({ handle }) => handle.close()));
 }
 
-/// Download + install the update (signature is verified by the plugin against
-/// the configured pubkey), reporting progress, then relaunch into the new build.
-export async function installUpdate(
-  update: Update,
+// download() resolves only after the native plugin has verified the signature.
+// Keep installation outside this loop so it can never run twice on failover.
+export async function downloadUpdate(
+  update: AvailableUpdate,
   onProgress: (progress: DownloadProgress) => void,
-): Promise<void> {
-  let downloaded = 0;
-  let total = 0;
-  await update.downloadAndInstall((event) => {
-    switch (event.event) {
-      case "Started":
-        total = event.data.contentLength ?? 0;
-        onProgress({ downloaded: 0, total, percent: 0 });
-        break;
-      case "Progress":
+): Promise<Update> {
+  const errors: string[] = [];
+  for (const { host, handle } of update.sources) {
+    let downloaded = 0;
+    let total = 0;
+    let percent = 0;
+    let active = true;
+    onProgress({ host, percent });
+    try {
+      await handle.download((event) => {
+        if (!active) return;
+        if (event.event === "Started") total = event.data.contentLength ?? 0;
+        if (event.event !== "Progress" || !total) return;
         downloaded += event.data.chunkLength;
-        onProgress({
-          downloaded,
-          total,
-          percent: total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0,
-        });
-        break;
-      case "Finished":
-        onProgress({ downloaded: total, total, percent: 100 });
-        break;
+        const next = Math.min(99, Math.floor((downloaded / total) * 100));
+        if (next !== percent) {
+          percent = next;
+          onProgress({ host, percent });
+        }
+      });
+      onProgress({ host, percent: 100 });
+      return handle;
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      errors.push(`${host} · ${message.replace(/\s*\(https?:\/\/\S+\)$/, "")}`);
+    } finally {
+      // Late channel messages from a previous source must not reset progress.
+      active = false;
     }
-  });
+  }
+  throw new Error(errors.join("\n"));
+}
+
+export async function installUpdate(verified: Update): Promise<void> {
+  await verified.install();
   const { relaunch } = await import("@tauri-apps/plugin-process");
   await relaunch();
 }

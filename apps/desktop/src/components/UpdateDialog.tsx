@@ -6,24 +6,28 @@ type UpdateDialogProps = {
   version: string | null;
   notes: string | null;
   percent: number;
+  host: string;
   error: string | null;
   onInstall: () => void;
   onRetry: () => void;
+  onManualDownload: () => void;
   onDismiss: () => void;
 };
 
 // Modal shown by the auto-updater. Reuses the close-dialog styling for a
 // consistent centered card. Nothing renders for idle/checking (the startup
 // check is silent until it finds something).
-export function UpdateDialog({ status, version, notes, percent, error, onInstall, onRetry, onDismiss }: UpdateDialogProps) {
+export function UpdateDialog({
+  status, version, notes, percent, host, error, onInstall, onRetry, onManualDownload, onDismiss,
+}: UpdateDialogProps) {
   const t = useT();
   if (status === "idle" || status === "checking") return null;
 
-  // While downloading, clicking the backdrop must not dismiss the install.
-  const dismissable = status !== "downloading";
+  const busy = status === "downloading" || status === "installing";
+  const failed = status === "error" || status === "downloadError" || status === "installError";
 
   return (
-    <div className="modal-overlay" onClick={dismissable ? onDismiss : undefined}>
+    <div className="modal-overlay" onClick={busy ? undefined : onDismiss}>
       <div className="close-dialog" onClick={(event) => event.stopPropagation()}>
         {status === "available" ? (
           <>
@@ -46,13 +50,15 @@ export function UpdateDialog({ status, version, notes, percent, error, onInstall
           </>
         ) : null}
 
-        {status === "downloading" ? (
+        {busy ? (
           <>
-            <strong className="close-dialog-title">{t("update.downloading", "正在下载更新…")}</strong>
+            <strong className="close-dialog-title">
+              {status === "installing" ? t("update.installing") : t("update.downloading")}
+            </strong>
             <div className="update-progress" aria-hidden="true">
               <span style={{ width: `${percent}%` }} />
             </div>
-            <p className="close-dialog-desc">{percent}%</p>
+            <p className="close-dialog-desc">{host}{percent > 0 ? ` · ${percent}%` : ""}</p>
           </>
         ) : null}
 
@@ -67,15 +73,20 @@ export function UpdateDialog({ status, version, notes, percent, error, onInstall
           </>
         ) : null}
 
-        {status === "error" ? (
+        {failed ? (
           <>
             <strong className="close-dialog-title">
-              {version ? t("update.installFailed", "更新安装失败") : t("update.failed", "检查更新失败")}
+              {status === "downloadError" ? t("update.downloadFailed")
+                : status === "installError" ? t("update.installFailed") : t("update.failed")}
             </strong>
-            <p className="close-dialog-desc">{error}</p>
+            {status === "downloadError" ? <p className="close-dialog-desc">{t("update.downloadHint")}</p> : null}
+            <p className="close-dialog-desc update-notes">{error}</p>
             <div className="close-dialog-actions">
               <button type="button" className="ghost-action" onClick={onDismiss}>
                 {t("common.close", "关闭")}
+              </button>
+              <button type="button" className="ghost-action" onClick={onManualDownload}>
+                {t("update.manualDownload")}
               </button>
               <button type="button" className="secondary-action" onClick={onRetry}>
                 {t("common.retry", "重试")}
